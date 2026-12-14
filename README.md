@@ -54,4 +54,4 @@ An agent with shell access can call the local `./vault-flow` command and parse i
 
 Run the offline tests with `python3 -m unittest discover -s tests -v`. Tests use fictional clients and an in-memory API double; they make no ITFlow writes. The implementation follows ITFlow's [API request format](https://docs.itflow.org/api/requests). There is no real API key or instance configuration in this repository.
 
-Vault-Flow is licensed under [MIT](LICENSE). No public remote or package release is set up yet.
+Vault-Flow is licensed under [MIT](LICENSE). The source is public at [sid-engel/Vault-Flow](https://github.com/sid-engel/Vault-Flow); no package release has been cut yet.
