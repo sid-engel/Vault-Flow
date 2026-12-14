@@ -55,12 +55,13 @@ class WireResponse:
 
 
 class FakeOpener:
-    def __init__(self):
+    def __init__(self, response=b'{"success":"True","data":[{"insert_id":12}]}'):
         self.requests = []
+        self.response = response
 
     def open(self, request, timeout):
         self.requests.append(request)
-        return WireResponse(b'{"success":"True","data":[{"insert_id":12}]}')
+        return WireResponse(self.response)
 
 
 class VaultFlowTests(unittest.TestCase):
@@ -110,6 +111,16 @@ class VaultFlowTests(unittest.TestCase):
         self.assertNotIn("ticket_billable", result)
         self.assertNotIn("ticket_invoice_id", result)
         self.assertNotIn("ticket_url_key", result)
+
+    def test_api_error_redacts_key_and_empty_list_is_safe(self):
+        opener = FakeOpener(b'{"success":"False","message":"bad test-key"}')
+        api = ITFlowAPI(Config("https://itflow.example.com", "test-key"), opener)
+        with self.assertRaises(VaultFlowError) as caught:
+            api.request("GET", "tickets/read.php", params={"ticket_id": 1})
+        self.assertNotIn("test-key", str(caught.exception))
+        self.assertIn("[redacted]", str(caught.exception))
+        opener.response = b'{"success":"False","message":"No resource (for this client and company) with the specified parameter(s)."}'
+        self.assertEqual(api.request("GET", "tickets/read.php", params={"client_id": 7})["data"], [])
 
     def test_duplicate_check_pages_and_blocks_nonclosed_match(self):
         self.api.ticket_rows = [ticket(i, f"Other {i}") for i in range(1, 101)] + [ticket(101, "Printer offline")]
