@@ -1,0 +1,129 @@
+"""JSON-first command line interface for people and local agents."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from .core import Config, ITFlowAPI, TicketService, VaultFlowError
+
+
+DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config.toml"
+
+
+def _client_selector(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--client", help="Exact ITFlow client name")
+    group.add_argument("--client-id", type=int, help="ITFlow client ID; 0 means an internal ticket")
+
+
+def _text_selector(parser: argparse.ArgumentParser, label: str) -> None:
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument(f"--{label}", help=f"{label.capitalize()} as plain text")
+    group.add_argument(f"--{label}-file", metavar="PATH", help="Read text from PATH, or - for stdin")
+
+
+def parser() -> argparse.ArgumentParser:
+    root = argparse.ArgumentParser(prog="vault-flow", description="Ticket-only ITFlow CLI. Writes require --apply; output is JSON.")
+    root.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Local TOML config file")
+    sub = root.add_subparsers(dest="area", required=True)
+
+    clients = sub.add_parser("clients", help="Read-only client ID lookup")
+    client_sub = clients.add_subparsers(dest="command", required=True)
+    find = client_sub.add_parser("find", help="Find an exact active client name")
+    find.add_argument("name")
+
+    tickets = sub.add_parser("tickets", help="Read and manage tickets")
+    ticket_sub = tickets.add_subparsers(dest="command", required=True)
+    listing = ticket_sub.add_parser("list", help="List a client's tickets")
+    _client_selector(listing)
+    listing.add_argument("--limit", type=int, default=50, help="Number to show; default 50")
+    show = ticket_sub.add_parser("show", help="Show one ticket")
+    show.add_argument("ticket_id", type=int)
+    create = ticket_sub.add_parser("create", help="Create a ticket, after a duplicate check")
+    _client_selector(create)
+    create.add_argument("--subject", required=True)
+    _text_selector(create, "details")
+    create.add_argument("--priority", choices=["Low", "Medium", "High", "Urgent"], default="Medium")
+    create.add_argument("--allow-duplicate", action="store_true", help="Allow an exact-subject open/resolved match")
+    create.add_argument("--apply", action="store_true", help="Perform the write; otherwise preview")
+    update = ticket_sub.add_parser("update", help="Change subject, details, or priority")
+    update.add_argument("ticket_id", type=int)
+    update.add_argument("--subject")
+    details_group = update.add_mutually_exclusive_group()
+    details_group.add_argument("--details")
+    details_group.add_argument("--details-file", metavar="PATH")
+    update.add_argument("--priority", choices=["Low", "Medium", "High", "Urgent"])
+    update.add_argument("--apply", action="store_true")
+
+    notes = sub.add_parser("notes", help="Internal ticket notes only")
+    note_sub = notes.add_subparsers(dest="command", required=True)
+    note_list = note_sub.add_parser("list", help="List internal notes on a ticket")
+    note_list.add_argument("ticket_id", type=int)
+    add = note_sub.add_parser("add", help="Add an internal note, optionally moving ticket status")
+    add.add_argument("ticket_id", type=int)
+    _text_selector(add, "text")
+    add.add_argument("--status", choices=["open", "on-hold", "resolved"], help="Status to set with this note")
+    add.add_argument("--apply", action="store_true")
+
+    return root
+
+
+def _file_or_text(args, name: str) -> str | None:
+    value = getattr(args, name, None)
+    file_name = getattr(args, f"{name}_file", None)
+    if file_name is None:
+        return value
+    try:
+        if file_name == "-":
+            value = sys.stdin.read(20_001)
+        else:
+            value = Path(file_name).read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise VaultFlowError(f"Could not read {name} file: {exc}") from exc
+    if len(value) > 20_000:
+        raise VaultFlowError(f"{name} file exceeds 20000 characters")
+    return value
+
+
+def execute(args, service: TicketService):
+    if args.area == "clients":
+        return {"client": service.client(client_name=args.name)}
+    if args.area == "tickets":
+        if args.command == "list":
+            if not 1 <= args.limit <= 1000:
+                raise VaultFlowError("limit must be between 1 and 1000")
+            client = service.client(client_id=args.client_id, client_name=args.client)
+            return {"client": client, "tickets": service.tickets(client["client_id"], limit=args.limit)}
+        if args.command == "show":
+            return {"ticket": service.ticket(args.ticket_id)}
+        if args.command == "create":
+            client = service.client(client_id=args.client_id, client_name=args.client)
+            result = service.create_ticket(
+                client["client_id"], args.subject, _file_or_text(args, "details"), args.priority,
+                apply=args.apply, allow_duplicate=args.allow_duplicate,
+            )
+            return {"client": client, **result}
+        if args.command == "update":
+            return service.update_ticket(args.ticket_id, subject=args.subject, details=_file_or_text(args, "details"), priority=args.priority, apply=args.apply)
+    if args.area == "notes":
+        if args.command == "list":
+            return {"notes": service.notes(args.ticket_id)}
+        if args.command == "add":
+            return service.add_note(args.ticket_id, _file_or_text(args, "text"), apply=args.apply, status=args.status)
+    raise VaultFlowError("Unknown command")
+
+
+def main(argv=None, service: TicketService | None = None) -> int:
+    args = parser().parse_args(argv)
+    try:
+        if service is None:
+            service = TicketService(ITFlowAPI(Config.load(args.config)))
+        result = execute(args, service)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 3 if "blocked" in result else 0
+    except VaultFlowError as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 2

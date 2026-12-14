@@ -1,33 +1,57 @@
 # Vault-Flow
 
-Vault-Flow is a public, reusable tool for vault-operated agents to handle straightforward ITFlow ticket work using context from a local Markdown vault. Its scope is tickets and internal notes on tickets.
+Vault-Flow gives vault-operated agents a narrow way to do routine ITFlow ticket work. It reads tickets, creates and updates them, and adds internal ticket notes. The agent can use a selected Markdown note for context, while ITFlow remains the ticket system of record.
 
-## Intended workflow
+The tool is ticketing-only. It does not access billing or ITFlow credential records, log work time, send client-facing replies, or offer a generic API passthrough. Its API client allows only a read-only client-name lookup and the ticket and internal-note endpoints it needs.
 
-1. An agent reads an explicitly selected vault note or prepared work summary.
-2. Vault-Flow resolves the intended ITFlow client and ticket, checking for an existing match before creating a new ticket.
-3. The agent previews the proposed ticket action and calls Vault-Flow to perform it through ITFlow's supported ticket API.
-4. Vault-Flow returns the ticket reference or note ID so the agent can report the result and, if requested, link it in the vault.
+## Requirements
 
-Initial actions will center on reading and creating tickets, updating ticket fields such as status or priority, and adding internal ticket notes. Ticket tasks may follow. Client-facing replies and notifications are outside the initial scope.
+- Python 3.11 or newer; no third-party runtime packages.
+- An ITFlow instance with the [v1 ticket API](https://docs.itflow.org/api/tickets) and an API key whose agent has the required Support permissions and client access.
 
-## Hard boundary
+## Setup
 
-Vault-Flow must not access ITFlow billing or credential records. It must not create or change invoices, payments, billable flags, work-time entries, passwords, or other credential records. It must not expose a generic API endpoint passthrough that could reach those modules. The ITFlow API key required to authorize ticket-only operations is a setup secret, not an ITFlow credential record to manage.
+1. Clone this repository.
+2. In ITFlow, open **Admin > Users > API Keys**. Create a key for an agent limited to the clients and Support permissions Vault-Flow needs. ITFlow's [API key instructions](https://docs.itflow.org/admin/api-keys) show the steps. You do **not** need the separate credential-decryption password.
+3. Run `cp config.example.toml config.toml` in the repo. Set `base_url` to your ITFlow instance and paste the key into `api_key`.
+4. Run `chmod 600 config.toml`. The filled-in `config.toml` is ignored by Git and stays in your local working folder.
 
-## Local configuration
+You can run `./vault-flow` from any directory or install the command with `python3 -m pip install -e .`. Use `./vault-flow --config /path/to/config.toml ...` if your local config is elsewhere. Never add the real config to Git with `git add -f`; only `config.example.toml` belongs in the public repository.
 
-1. In ITFlow, open **Admin > Users > API Keys** and create a key for an agent with only the ticket permissions and client access this tool needs. ITFlow's [API key instructions](https://docs.itflow.org/admin/api-keys) show the creation steps. Vault-Flow does not need the separate credential-decryption password.
-2. Copy the example: `cp config.example.toml config.toml`.
-3. Edit `config.toml`: set `base_url` to your ITFlow instance and paste the API key into `api_key`.
-4. Keep `config.toml` local. It is ignored by Git; `chmod 600 config.toml` limits local file access.
+## Agent workflow
 
-Only `config.example.toml` belongs in commits. The real `config.toml` lives inside the local repository folder but outside tracked Git history. Never put the key in a vault note or commit it with `git add -f`.
+Every command returns JSON. Read commands run immediately. Write commands **preview by default** and perform the write only with `--apply`. An agent should inspect the preview, then run the same command with `--apply` when that write is authorized. Vault-Flow returns a ticket reference or record ID; it does not edit vault notes itself.
 
-## Public-repository boundary
+```bash
+./vault-flow clients find "Example Co"
+./vault-flow tickets list --client "Example Co"
+./vault-flow tickets show 42
 
-This repository contains only generic code, fictional fixtures, and documentation. Do not commit vault content, client details, API keys, logs, or the filled-in local config.
+# Exact-subject active ticket matches are blocked to avoid duplicate creation.
+./vault-flow tickets create --client "Example Co" --subject "Printer offline" --details-file issue.txt
+./vault-flow tickets create --client "Example Co" --subject "Printer offline" --details-file issue.txt --apply
 
-## Status
+./vault-flow tickets update 42 --priority High
+./vault-flow tickets update 42 --priority High --apply
 
-Planning scaffold only. No ITFlow instance is connected and no tickets have been created by this tool. The local project folder is named `Vault-Flow`; no public remote exists yet.
+./vault-flow notes list 42
+./vault-flow notes add 42 --text-file findings.txt
+./vault-flow notes add 42 --text-file findings.txt --status resolved --apply
+
+```
+
+`--client` matches an ITFlow client name exactly; `--client-id` accepts its numeric ID, with `0` for an internal ticket. `--details-file -` and `--text-file -` read standard input, which is useful when an agent prepares a short summary from a vault note. Text is HTML-escaped before ITFlow receives it. `--status` on an internal note can set `open`, `on-hold`, or `resolved`; it never changes the note to a public reply. The tool does not set ticket billable flags or reply time worked. ITFlow's own ticket defaults still apply to a newly created ticket.
+
+The duplicate check looks for the same subject, ignoring case, on any ticket that is not closed for that client. If the match is intentional, add `--allow-duplicate`. Exit status is `0` for success or preview, `2` for an error, and `3` when creation is blocked by a possible duplicate. A write request is not automatically retried after a network error, because the server may have completed it; check ITFlow before trying again.
+
+Ticket tasks are not part of this release. Some ITFlow installs do not expose the documented `tasks/read.php` endpoint. The ticket and internal-note routes were checked for presence on the development instance, but authenticated calls still require a configured key.
+
+## Agent integration
+
+An agent with shell access can call the local `./vault-flow` command and parse its JSON result. [AGENTS.md](AGENTS.md) gives agents the tool boundary and the read, preview, apply sequence. The public tool reads only files explicitly passed to it. It does not scan a vault, sync all notes, or publish vault data.
+
+## Development
+
+Run the offline tests with `python3 -m unittest discover -s tests -v`. Tests use fictional clients and an in-memory API double; they make no ITFlow writes. The implementation follows ITFlow's [API request format](https://docs.itflow.org/api/requests). There is no real API key or instance configuration in this repository.
+
+Vault-Flow is licensed under [MIT](LICENSE). No public remote or package release is set up yet.

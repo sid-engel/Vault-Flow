@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vault-flow"
+version = "0.1.0"
+description = "Ticket-only ITFlow actions for vault-operated agents"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [{name = "Sid Engel"}]
+dependencies = []
+
+[project.scripts]
+vault-flow = "vault_flow.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["vault_flow*"]

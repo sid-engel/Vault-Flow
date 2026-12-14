@@ -1,0 +1,311 @@
+"""Narrow ITFlow API client and ticket workflow.
+
+Only endpoint and field allowlists in this file can reach the network. The API
+key is never included in an exception, URL, or output object.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import re
+import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+class VaultFlowError(Exception):
+    """A safe error suitable for the CLI to show."""
+
+
+@dataclass(frozen=True)
+class Config:
+    base_url: str
+    api_key: str
+
+    @classmethod
+    def load(cls, path: Path) -> "Config":
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError as exc:
+            raise VaultFlowError(
+                f"Missing {path}. Copy config.example.toml to config.toml and fill it in."
+            ) from exc
+        except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
+            raise VaultFlowError(f"Could not read config: {exc}") from exc
+        section = data.get("itflow")
+        if not isinstance(section, dict):
+            raise VaultFlowError("Config needs an [itflow] section")
+        base_url = section.get("base_url")
+        api_key = section.get("api_key")
+        if not isinstance(base_url, str) or not isinstance(api_key, str):
+            raise VaultFlowError("Config needs string base_url and api_key values")
+        parsed = urllib.parse.urlsplit(base_url.strip())
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise VaultFlowError("base_url must be an HTTPS ITFlow URL without credentials, query, or fragment")
+        if not api_key.strip() or api_key == "YOUR_ITFLOW_API_KEY":
+            raise VaultFlowError("Enter a real ITFlow API key in config.toml")
+        return cls(base_url=base_url.rstrip("/"), api_key=api_key.strip())
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        raise VaultFlowError("ITFlow redirected the API request; check base_url and server configuration")
+
+
+GET_ENDPOINTS = {
+    "clients/read.php",
+    "tickets/read.php",
+    "ticket_replies/read.php",
+}
+GET_FIELDS = {
+    "clients/read.php": frozenset({"client_id", "client_name"}),
+    "tickets/read.php": frozenset({"ticket_id", "client_id", "limit", "offset"}),
+    "ticket_replies/read.php": frozenset({"ticket_id", "client_id", "type", "limit", "offset"}),
+}
+POST_FIELDS = {
+    "tickets/create.php": frozenset({"client_id", "ticket_subject", "ticket_details", "ticket_priority"}),
+    "tickets/update.php": frozenset({"client_id", "ticket_id", "ticket_subject", "ticket_details", "ticket_priority"}),
+    "ticket_replies/create.php": frozenset({"client_id", "ticket_id", "ticket_reply", "ticket_reply_type", "ticket_status"}),
+}
+
+
+class ITFlowAPI:
+    def __init__(self, config: Config, opener=None):
+        self.config = config
+        self.opener = opener or urllib.request.build_opener(_NoRedirect())
+
+    def request(self, method: str, endpoint: str, *, params=None, payload=None) -> dict[str, Any]:
+        if method == "GET":
+            if endpoint not in GET_ENDPOINTS or payload is not None or (params and set(params) - GET_FIELDS[endpoint]):
+                raise VaultFlowError("Endpoint or method is outside Vault-Flow's ticket-only allowlist")
+            if endpoint == "clients/read.php" and (not params or ("client_id" in params) == ("client_name" in params)):
+                raise VaultFlowError("Client lookup requires exactly one ID or exact name")
+            if endpoint == "tickets/read.php" and (not params or not ({"ticket_id", "client_id"} & set(params))):
+                raise VaultFlowError("Ticket read requires a ticket or client ID")
+            if endpoint == "ticket_replies/read.php" and (not params or params.get("type") != "Internal"):
+                raise VaultFlowError("Only internal ticket notes may be read")
+            if endpoint == "ticket_replies/read.php" and "ticket_id" not in params:
+                raise VaultFlowError("Internal note read requires a ticket ID")
+        elif method == "POST":
+            allowed = POST_FIELDS.get(endpoint)
+            if allowed is None or params is not None or not isinstance(payload, dict) or set(payload) - allowed:
+                raise VaultFlowError("Endpoint or field is outside Vault-Flow's ticket-only allowlist")
+            if endpoint == "ticket_replies/create.php" and (
+                payload.get("ticket_reply_type") != "Internal" or payload.get("ticket_status", 2) not in (2, 3, 4)
+            ):
+                raise VaultFlowError("Only internal notes and supported ticket statuses are allowed")
+        else:
+            raise VaultFlowError("Unsupported HTTP method")
+        url = self.config.base_url + "/api/v1/" + endpoint
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        body = None if method == "GET" else json.dumps(payload).encode("utf-8")
+        request = urllib.request.Request(
+            url,
+            data=body,
+            method=method,
+            headers={
+                "X-API-Key": self.config.api_key,
+                "Accept": "application/json",
+                **({"Content-Type": "application/json"} if body is not None else {}),
+            },
+        )
+        try:
+            with self.opener.open(request, timeout=20) as response:
+                raw = response.read(2_000_001)
+        except VaultFlowError:
+            raise
+        except urllib.error.HTTPError as exc:
+            if 300 <= exc.code < 400:
+                raise VaultFlowError("ITFlow redirected the API request; check base_url") from exc
+            detail = ""
+            try:
+                detail = json.loads(exc.read(4096)).get("message", "")
+            except (ValueError, AttributeError):
+                pass
+            detail = str(detail).replace(self.config.api_key, "[redacted]")
+            raise VaultFlowError(f"ITFlow API returned HTTP {exc.code}: {detail or 'request failed'}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = str(getattr(exc, "reason", exc)).replace(self.config.api_key, "[redacted]")
+            raise VaultFlowError(f"Could not reach ITFlow: {reason}") from exc
+        if len(raw) > 2_000_000:
+            raise VaultFlowError("ITFlow response was unexpectedly large")
+        try:
+            answer = json.loads(raw)
+        except (UnicodeError, ValueError) as exc:
+            raise VaultFlowError("ITFlow returned a non-JSON response") from exc
+        if not isinstance(answer, dict):
+            raise VaultFlowError("ITFlow returned an invalid response")
+        if answer.get("success") != "True":
+            message = str(answer.get("message") or "request failed").replace(self.config.api_key, "[redacted]")
+            if method == "GET" and "No resource" in message:
+                return {"data": []}
+            raise VaultFlowError(f"ITFlow API rejected request: {message}")
+        if not isinstance(answer.get("data"), list):
+            raise VaultFlowError("ITFlow response is missing data list")
+        return answer
+
+
+def positive_id(value: Any, name: str, *, allow_zero: bool = False) -> int:
+    try:
+        result = int(value)
+    except (TypeError, ValueError) as exc:
+        raise VaultFlowError(f"{name} must be a number") from exc
+    if result < (0 if allow_zero else 1):
+        raise VaultFlowError(f"{name} must be {'zero or greater' if allow_zero else 'positive'}")
+    return result
+
+
+def required_text(value: str | None, label: str, max_length: int = 20_000) -> str:
+    if not isinstance(value, str):
+        raise VaultFlowError(f"{label} must be text")
+    value = value.strip()
+    if not value:
+        raise VaultFlowError(f"{label} cannot be empty")
+    if len(value) > max_length:
+        raise VaultFlowError(f"{label} exceeds {max_length} characters")
+    return value
+
+
+def render_text(value: str) -> str:
+    """Render selected plain text safely as simple HTML for ITFlow."""
+    paragraphs = re.split(r"\n\s*\n", value.replace("\r\n", "\n"))
+    return "".join("<p>" + html.escape(p).replace("\n", "<br>") + "</p>" for p in paragraphs if p.strip())
+
+
+def safe_ticket(row: dict[str, Any]) -> dict[str, Any]:
+    """Drop ITFlow's billing, guest-link and other unrelated response fields."""
+    keys = (
+        "ticket_id", "ticket_prefix", "ticket_number", "ticket_client_id",
+        "ticket_subject", "ticket_details", "ticket_priority", "ticket_status",
+        "ticket_status_name", "ticket_created_at", "ticket_updated_at",
+    )
+    out = {key: row.get(key) for key in keys if key in row}
+    out["reference"] = str(row.get("ticket_prefix") or "") + str(row.get("ticket_number") or "")
+    return out
+
+
+def safe_note(row: dict[str, Any]) -> dict[str, Any]:
+    keys = ("ticket_reply_id", "ticket_reply", "ticket_reply_type", "ticket_reply_created_at", "ticket_reply_by_name")
+    return {key: row.get(key) for key in keys if key in row}
+
+
+class TicketService:
+    def __init__(self, api: ITFlowAPI):
+        self.api = api
+
+    def client(self, *, client_id: int | None = None, client_name: str | None = None) -> dict[str, Any]:
+        if (client_id is None) == (client_name is None):
+            raise VaultFlowError("Choose exactly one of client_id or client_name")
+        if client_id is not None:
+            client_id = positive_id(client_id, "client_id", allow_zero=True)
+            if client_id == 0:
+                return {"client_id": 0, "client_name": "Internal"}
+            params = {"client_id": client_id}
+        else:
+            params = {"client_name": required_text(client_name or "", "client name", 255)}
+        rows = self.api.request("GET", "clients/read.php", params=params)["data"]
+        rows = [r for r in rows if r.get("client_archived_at") is None]
+        if len(rows) != 1:
+            raise VaultFlowError(f"Expected one active client, found {len(rows)}")
+        return {"client_id": positive_id(rows[0]["client_id"], "client_id"), "client_name": rows[0]["client_name"]}
+
+    def ticket(self, ticket_id: int) -> dict[str, Any]:
+        ticket_id = positive_id(ticket_id, "ticket_id")
+        rows = self.api.request("GET", "tickets/read.php", params={"ticket_id": ticket_id})["data"]
+        if len(rows) != 1:
+            raise VaultFlowError("Ticket was not found or is not visible to this API key")
+        return safe_ticket(rows[0])
+
+    def tickets(self, client_id: int, *, limit: int | None = None, max_records: int = 10_000) -> list[dict[str, Any]]:
+        client_id = positive_id(client_id, "client_id", allow_zero=True)
+        result: list[dict[str, Any]] = []
+        offset = 0
+        page_size = 100
+        while True:
+            requested = min(page_size, limit - len(result)) if limit is not None else page_size
+            rows = self.api.request("GET", "tickets/read.php", params={"client_id": client_id, "limit": requested, "offset": offset})["data"]
+            result.extend(safe_ticket(row) for row in rows)
+            if (limit is not None and len(result) >= limit) or len(rows) < requested:
+                return result
+            if len(result) >= max_records:
+                raise VaultFlowError("Ticket list exceeds safe paging limit; narrow the client scope")
+            offset += requested
+
+    def notes(self, ticket_id: int) -> list[dict[str, Any]]:
+        ticket = self.ticket(ticket_id)
+        result: list[dict[str, Any]] = []
+        offset = 0
+        while True:
+            rows = self.api.request("GET", "ticket_replies/read.php", params={"ticket_id": ticket_id, "type": "Internal", "client_id": ticket["ticket_client_id"], "limit": 100, "offset": offset})["data"]
+            result.extend(safe_note(row) for row in rows if row.get("ticket_reply_type") == "Internal")
+            if len(rows) < 100:
+                return result
+            if len(result) >= 10_000:
+                raise VaultFlowError("Note list exceeds safe paging limit")
+            offset += 100
+
+    def create_ticket(self, client_id: int, subject: str, details: str, priority: str = "Medium", *, apply: bool = False, allow_duplicate: bool = False) -> dict[str, Any]:
+        client_id = positive_id(client_id, "client_id", allow_zero=True)
+        subject = required_text(subject, "subject", 255)
+        details = required_text(details, "details")
+        if priority not in {"Low", "Medium", "High", "Urgent"}:
+            raise VaultFlowError("priority must be Low, Medium, High, or Urgent")
+        matches = [t for t in self.tickets(client_id) if t.get("ticket_subject", "").strip().casefold() == subject.casefold() and str(t.get("ticket_status")) != "5"]
+        if matches and not allow_duplicate:
+            return {"blocked": "possible_duplicate", "matches": matches}
+        plan = {"action": "create_ticket", "client_id": client_id, "subject": subject, "details": details, "priority": priority}
+        if not apply:
+            return {"preview": plan}
+        answer = self.api.request("POST", "tickets/create.php", payload={"client_id": client_id, "ticket_subject": subject, "ticket_details": render_text(details), "ticket_priority": priority})
+        return {"created": {"ticket_id": positive_id(answer["data"][0]["insert_id"], "ticket_id"), "reference": answer.get("ticket_reference")}}
+
+    def update_ticket(self, ticket_id: int, *, subject: str | None = None, details: str | None = None, priority: str | None = None, apply: bool = False) -> dict[str, Any]:
+        ticket = self.ticket(ticket_id)
+        if str(ticket.get("ticket_status")) == "5":
+            raise VaultFlowError("Closed tickets cannot be updated")
+        changes = {}
+        if subject is not None:
+            changes["ticket_subject"] = required_text(subject, "subject", 255)
+        if details is not None:
+            changes["ticket_details"] = render_text(required_text(details, "details"))
+        if priority is not None:
+            if priority not in {"Low", "Medium", "High", "Urgent"}:
+                raise VaultFlowError("priority must be Low, Medium, High, or Urgent")
+            changes["ticket_priority"] = priority
+        if not changes:
+            raise VaultFlowError("Specify at least one ticket field to update")
+        plan = {"action": "update_ticket", "ticket_id": ticket_id, "client_id": ticket["ticket_client_id"], "changes": changes}
+        if not apply:
+            return {"preview": plan}
+        self.api.request("POST", "tickets/update.php", payload={"ticket_id": ticket_id, "client_id": ticket["ticket_client_id"], **changes})
+        return {"updated": {"ticket_id": ticket_id, "reference": ticket["reference"]}}
+
+    def add_note(self, ticket_id: int, text: str, *, apply: bool = False, status: str | None = None) -> dict[str, Any]:
+        ticket = self.ticket(ticket_id)
+        if str(ticket.get("ticket_status")) == "5":
+            raise VaultFlowError("Closed tickets cannot take notes")
+        text = required_text(text, "note")
+        statuses = {"open": 2, "on-hold": 3, "resolved": 4}
+        if status is not None and status not in statuses:
+            raise VaultFlowError("status must be open, on-hold, or resolved")
+        plan = {"action": "add_internal_note", "ticket_id": ticket_id, "client_id": ticket["ticket_client_id"], "note": text, "status": status}
+        if not apply:
+            return {"preview": plan}
+        payload = {"ticket_id": ticket_id, "client_id": ticket["ticket_client_id"], "ticket_reply": render_text(text), "ticket_reply_type": "Internal"}
+        if status is not None:
+            payload["ticket_status"] = statuses[status]
+        answer = self.api.request("POST", "ticket_replies/create.php", payload=payload)
+        return {"added": {"ticket_id": ticket_id, "note_id": answer["data"][0].get("insert_id"), "status": status}}
