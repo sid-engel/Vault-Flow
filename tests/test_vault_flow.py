@@ -25,8 +25,6 @@ class FakeAPI:
 
     def request(self, method, endpoint, *, params=None, payload=None):
         self.calls.append((method, endpoint, params, payload))
-        if endpoint == "clients/read.php":
-            return {"data": [{"client_id": "7", "client_name": "Example Co", "client_archived_at": None, "client_rate": "999.00"}]}
         if endpoint == "tickets/read.php":
             if "ticket_id" in params:
                 rows = [row for row in self.ticket_rows if row["ticket_id"] == str(params["ticket_id"])]
@@ -67,7 +65,7 @@ class FakeOpener:
 class VaultFlowTests(unittest.TestCase):
     def setUp(self):
         self.api = FakeAPI()
-        self.service = TicketService(self.api)
+        self.service = TicketService(self.api, clients={"Example Co": 7})
 
     def test_config_requires_real_key_and_https(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -80,6 +78,8 @@ class VaultFlowTests(unittest.TestCase):
                 Config.load(path)
             path.write_text('[itflow]\nbase_url="https://itflow.example.com"\napi_key="test-key"\n')
             self.assertEqual(Config.load(path).api_key, "test-key")
+            path.write_text('[itflow]\nbase_url="https://itflow.example.com"\napi_key="test-key"\n[clients]\n"Example Co"=7\n')
+            self.assertEqual(Config.load(path).clients, {"Example Co": 7})
 
     def test_wire_allowlist_and_key_header(self):
         opener = FakeOpener()
@@ -102,8 +102,15 @@ class VaultFlowTests(unittest.TestCase):
         with self.assertRaises(VaultFlowError):
             api.request("GET", "credentials/read.php", params={"client_id": 7})
         with self.assertRaises(VaultFlowError):
+            api.request("GET", "clients/read.php", params={"client_id": 7})
+        with self.assertRaises(VaultFlowError):
             api.request("GET", "tasks/read.php", params={"ticket_id": 11})
         self.assertEqual(len(opener.requests), 1)
+
+    def test_client_lookup_is_local_only(self):
+        self.assertEqual(self.service.client(client_name="example co"), {"client_id": 7, "client_name": "Example Co"})
+        self.assertEqual(self.service.client(client_id=7), {"client_id": 7, "client_name": "Example Co"})
+        self.assertEqual(self.api.calls, [])
 
     def test_ticket_reads_drop_billing_and_guest_link(self):
         result = self.service.ticket(11)

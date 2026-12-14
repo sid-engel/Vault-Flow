@@ -15,7 +15,7 @@ DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config.toml"
 
 def _client_selector(parser: argparse.ArgumentParser) -> None:
     group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--client", help="Exact ITFlow client name")
+    group.add_argument("--client", help="Client alias in local config.toml [clients]")
     group.add_argument("--client-id", type=int, help="ITFlow client ID; 0 means an internal ticket")
 
 
@@ -30,9 +30,9 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Local TOML config file")
     sub = root.add_subparsers(dest="area", required=True)
 
-    clients = sub.add_parser("clients", help="Read-only client ID lookup")
+    clients = sub.add_parser("clients", help="Local client alias lookup (no ITFlow API call)")
     client_sub = clients.add_subparsers(dest="command", required=True)
-    find = client_sub.add_parser("find", help="Find an exact active client name")
+    find = client_sub.add_parser("find", help="Find a client alias in local config")
     find.add_argument("name")
 
     tickets = sub.add_parser("tickets", help="Read and manage tickets")
@@ -120,7 +120,8 @@ def main(argv=None, service: TicketService | None = None) -> int:
     args = parser().parse_args(argv)
     try:
         if service is None:
-            service = TicketService(ITFlowAPI(Config.load(args.config)))
+            config = Config.load(args.config)
+            service = TicketService(ITFlowAPI(config), clients=config.clients)
         result = execute(args, service)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 3 if "blocked" in result else 0

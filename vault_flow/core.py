@@ -13,7 +13,7 @@ import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +26,7 @@ class VaultFlowError(Exception):
 class Config:
     base_url: str
     api_key: str
+    clients: dict[str, int] = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Path) -> "Config":
@@ -56,7 +57,15 @@ class Config:
             raise VaultFlowError("base_url must be an HTTPS ITFlow URL without credentials, query, or fragment")
         if not api_key.strip() or api_key == "YOUR_ITFLOW_API_KEY":
             raise VaultFlowError("Enter a real ITFlow API key in config.toml")
-        return cls(base_url=base_url.rstrip("/"), api_key=api_key.strip())
+        clients = data.get("clients", {})
+        if not isinstance(clients, dict):
+            raise VaultFlowError("[clients] must map names to numeric client IDs")
+        for name, client_id in clients.items():
+            if not isinstance(name, str) or not name.strip() or type(client_id) is not int or client_id < 1:
+                raise VaultFlowError("[clients] must map nonempty names to positive numeric client IDs")
+        if len({name.casefold() for name in clients}) != len(clients):
+            raise VaultFlowError("[clients] names must be unique ignoring case")
+        return cls(base_url=base_url.rstrip("/"), api_key=api_key.strip(), clients=clients)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -65,12 +74,10 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 GET_ENDPOINTS = {
-    "clients/read.php",
     "tickets/read.php",
     "ticket_replies/read.php",
 }
 GET_FIELDS = {
-    "clients/read.php": frozenset({"client_id", "client_name"}),
     "tickets/read.php": frozenset({"ticket_id", "client_id", "limit", "offset"}),
     "ticket_replies/read.php": frozenset({"ticket_id", "client_id", "type", "limit", "offset"}),
 }
@@ -90,8 +97,6 @@ class ITFlowAPI:
         if method == "GET":
             if endpoint not in GET_ENDPOINTS or payload is not None or (params and set(params) - GET_FIELDS[endpoint]):
                 raise VaultFlowError("Endpoint or method is outside Vault-Flow's ticket-only allowlist")
-            if endpoint == "clients/read.php" and (not params or ("client_id" in params) == ("client_name" in params)):
-                raise VaultFlowError("Client lookup requires exactly one ID or exact name")
             if endpoint == "tickets/read.php" and (not params or not ({"ticket_id", "client_id"} & set(params))):
                 raise VaultFlowError("Ticket read requires a ticket or client ID")
             if endpoint == "ticket_replies/read.php" and (not params or params.get("type") != "Internal"):
@@ -203,8 +208,9 @@ def safe_note(row: dict[str, Any]) -> dict[str, Any]:
 
 
 class TicketService:
-    def __init__(self, api: ITFlowAPI):
+    def __init__(self, api: ITFlowAPI, clients: dict[str, int] | None = None):
         self.api = api
+        self.clients = clients or {}
 
     def client(self, *, client_id: int | None = None, client_name: str | None = None) -> dict[str, Any]:
         if (client_id is None) == (client_name is None):
@@ -213,14 +219,13 @@ class TicketService:
             client_id = positive_id(client_id, "client_id", allow_zero=True)
             if client_id == 0:
                 return {"client_id": 0, "client_name": "Internal"}
-            params = {"client_id": client_id}
-        else:
-            params = {"client_name": required_text(client_name or "", "client name", 255)}
-        rows = self.api.request("GET", "clients/read.php", params=params)["data"]
-        rows = [r for r in rows if r.get("client_archived_at") is None]
-        if len(rows) != 1:
-            raise VaultFlowError(f"Expected one active client, found {len(rows)}")
-        return {"client_id": positive_id(rows[0]["client_id"], "client_id"), "client_name": rows[0]["client_name"]}
+            name = next((name for name, known_id in self.clients.items() if known_id == client_id), None)
+            return {"client_id": client_id, "client_name": name}
+        name = required_text(client_name or "", "client name", 255)
+        matches = [(known_name, known_id) for known_name, known_id in self.clients.items() if known_name.casefold() == name.casefold()]
+        if len(matches) != 1:
+            raise VaultFlowError("Client name is not in local config.toml [clients]; use --client-id or add a mapping")
+        return {"client_id": matches[0][1], "client_name": matches[0][0]}
 
     def ticket(self, ticket_id: int) -> dict[str, Any]:
         ticket_id = positive_id(ticket_id, "ticket_id")

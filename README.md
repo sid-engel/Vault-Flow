@@ -2,7 +2,7 @@
 
 Vault-Flow gives vault-operated agents a narrow way to do routine ITFlow ticket work. It reads tickets, creates and updates them, and adds internal ticket notes. The agent can use a selected Markdown note for context, while ITFlow remains the ticket system of record.
 
-The tool is ticketing-only. It does not access billing or ITFlow credential records, log work time, send client-facing replies, or offer a generic API passthrough. Its API client allows only a read-only client-name lookup and the ticket and internal-note endpoints it needs.
+The tool is ticketing-only. It does not call billing, client, or ITFlow credential endpoints, log work time, send client-facing replies, or offer a generic API passthrough. Its API client allows only the ticket and internal-note endpoints it needs.
 
 ## Requirements
 
@@ -12,9 +12,17 @@ The tool is ticketing-only. It does not access billing or ITFlow credential reco
 ## Setup
 
 1. Clone this repository.
-2. In ITFlow, open **Admin > Users > API Keys**. Create a key for an agent limited to the clients and Support permissions Vault-Flow needs. ITFlow's [API key instructions](https://docs.itflow.org/admin/api-keys) show the steps. You do **not** need the separate credential-decryption password.
+2. In ITFlow, create a dedicated non-admin agent and role for this key. Set **Support = Modify**; set **Credentials, Sales, Financial, Purchasing, Reports, and AI = None**. Set **Clients = None** because Vault-Flow uses local client IDs. Restrict the agent's **Client access** to only the clients it should service. Then create a short-lived key for that agent in **Admin > Users > API Keys**. See ITFlow's [roles](https://docs.itflow.org/admin/roles), [key permissions](https://docs.itflow.org/api/permissions), and [API key instructions](https://docs.itflow.org/admin/api-keys). You do **not** need the separate credential-decryption password.
 3. Run `cp config.example.toml config.toml` in the repo. Set `base_url` to your ITFlow instance and paste the key into `api_key`.
-4. Run `chmod 600 config.toml`. The filled-in `config.toml` is ignored by Git and stays in your local working folder.
+4. Optionally add client-name-to-ID aliases under `[clients]` in `config.toml`; otherwise use `--client-id`. Find the IDs in ITFlow's client pages. Run `chmod 600 config.toml`. The filled-in `config.toml` is ignored by Git and stays in your local working folder.
+
+### What the boundary guarantees
+
+ITFlow enforces the key's agent role and client access on the server. With the role above, a bypassed CLI still cannot call the Credentials, Sales, or Financial APIs with this key. Vault-Flow itself also rejects every endpoint outside tickets and internal ticket notes and omits unrelated fields from its JSON output. The key should have an expiry date and be revoked when retired.
+
+**The current local setup is not a strict ticket-only security boundary.** ITFlow's Support permission also covers assets, documents, licenses, and other support records. ITFlow does not offer a separate ticket-only API-key scope. An agent or other process that can read `config.toml` can reuse the key to call those other Support endpoints directly; `chmod 600` keeps out other OS users, not processes running as the same user. For strict isolation, run a ticket-only broker under a separate OS account that alone can read the key, and grant the vault agent access only to the broker's narrow socket/command interface. The broker must enforce the endpoint, field, client, and output allowlists server-side; the agent must not be able to execute arbitrary code as the broker account or access its key. This isolation layer is not part of the current CLI.
+
+Ticket text and internal notes can themselves contain secrets typed by humans. Neither ITFlow roles nor an endpoint allowlist can guarantee that those ticket fields are free of sensitive information. Review ticket content before sending it to any agent.
 
 You can run `./vault-flow` from any directory or install the command with `python3 -m pip install -e .`. Use `./vault-flow --config /path/to/config.toml ...` if your local config is elsewhere. Never add the real config to Git with `git add -f`; only `config.example.toml` belongs in the public repository.
 
@@ -40,7 +48,7 @@ Every command returns JSON. Read commands run immediately. Write commands **prev
 
 ```
 
-`--client` matches an ITFlow client name exactly; `--client-id` accepts its numeric ID, with `0` for an internal ticket. `--details-file -` and `--text-file -` read standard input, which is useful when an agent prepares a short summary from a vault note. Text is HTML-escaped before ITFlow receives it. `--status` on an internal note can set `open`, `on-hold`, or `resolved`; it never changes the note to a public reply. The tool does not set ticket billable flags or reply time worked. ITFlow's own ticket defaults still apply to a newly created ticket.
+`--client` matches a local `[clients]` alias ignoring case; `clients find` only reads local config. `--client-id` accepts a numeric ITFlow ID, with `0` for an internal ticket. `--details-file -` and `--text-file -` read standard input, which is useful when an agent prepares a short summary from a vault note. Text is HTML-escaped before ITFlow receives it. `--status` on an internal note can set `open`, `on-hold`, or `resolved`; it never changes the note to a public reply. The tool does not set ticket billable flags or reply time worked. ITFlow's own ticket defaults still apply to a newly created ticket.
 
 The duplicate check looks for the same subject, ignoring case, on any ticket that is not closed for that client. If the match is intentional, add `--allow-duplicate`. Exit status is `0` for success or preview, `2` for an error, and `3` when creation is blocked by a possible duplicate. A write request is not automatically retried after a network error, because the server may have completed it; check ITFlow before trying again.
 
