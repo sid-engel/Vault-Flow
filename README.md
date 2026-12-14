@@ -13,11 +13,20 @@ Initial actions will center on reading and creating tickets, updating ticket fie
 
 ## Hard boundary
 
-Vault-Flow must not access ITFlow billing or credential records. It must not create or change invoices, payments, billable flags, work-time entries, passwords, or other credential records. It must not expose a generic API endpoint passthrough that could reach those modules. The ITFlow API key required to authorize ticket-only operations is a setup secret, not a credential record to manage; it stays outside the vault and Git.
+Vault-Flow must not access ITFlow billing or credential records. It must not create or change invoices, payments, billable flags, work-time entries, passwords, or other credential records. It must not expose a generic API endpoint passthrough that could reach those modules. The ITFlow API key required to authorize ticket-only operations is a setup secret, not an ITFlow credential record to manage.
+
+## Local configuration
+
+1. In ITFlow, open **Admin > Users > API Keys** and create a key for an agent with only the ticket permissions and client access this tool needs. ITFlow's [API key instructions](https://docs.itflow.org/admin/api-keys) show the creation steps. Vault-Flow does not need the separate credential-decryption password.
+2. Copy the example: `cp config.example.toml config.toml`.
+3. Edit `config.toml`: set `base_url` to your ITFlow instance and paste the API key into `api_key`.
+4. Keep `config.toml` local. It is ignored by Git; `chmod 600 config.toml` limits local file access.
+
+Only `config.example.toml` belongs in commits. The real `config.toml` lives inside the local repository folder but outside tracked Git history. Never put the key in a vault note or commit it with `git add -f`.
 
 ## Public-repository boundary
 
-This repository contains only generic code, fictional fixtures, and documentation. Do not commit vault content, client details, API keys, logs, or local configuration.
+This repository contains only generic code, fictional fixtures, and documentation. Do not commit vault content, client details, API keys, logs, or the filled-in local config.
 
 ## Status
 

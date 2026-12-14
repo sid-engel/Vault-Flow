@@ -4,6 +4,7 @@
 *.key
 *.pem
 config.local.*
+/config.toml
 *.sqlite
 *.db
 *.log

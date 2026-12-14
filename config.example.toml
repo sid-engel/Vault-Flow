@@ -1,0 +1,6 @@
+# Copy this file to config.toml, then enter your own ITFlow URL and API key.
+# config.toml is ignored by Git. Never add a real key to this example file.
+
+[itflow]
+base_url = "https://itflow.example.com"
+api_key = "YOUR_ITFLOW_API_KEY"
