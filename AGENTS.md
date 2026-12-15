@@ -10,4 +10,4 @@ Use Vault-Flow only for ITFlow ticket work requested or authorized by the user. 
 
 The API key lives in ignored `config.toml` in the local working tree. Never print it, put it in an agent prompt, copy it into a vault note, or commit it. The separate ITFlow credential-decryption password is not used.
 
-The ITFlow key must belong to a dedicated, non-admin agent with Support Modify, no Credentials/Sales/Financial access, and limited client access. The CLI allowlist is not a sandbox: a same-user agent with filesystem/network access can read the key and bypass this CLI. Sid chose the simpler same-account deployment and accepts that limitation; do not claim that the key itself is ticket-only.
+The ITFlow key must belong to a dedicated, non-admin ITFlow API/service account with Support Modify, no Credentials/Sales/Financial access, and limited client access. This does not require a separate local OS account. The CLI allowlist is not a sandbox: a same-user agent with filesystem/network access can read the key and bypass this CLI. Sid chose the simpler same-account deployment and accepts that limitation; do not claim that the key itself is ticket-only.

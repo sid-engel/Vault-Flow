@@ -12,13 +12,15 @@ The tool is ticketing-only. It does not call billing, client, or ITFlow credenti
 ## Setup
 
 1. Clone this repository.
-2. In ITFlow, create a dedicated non-admin agent and role for this key. Set **Support = Modify**; set **Credentials, Sales, Financial, Purchasing, Reports, and AI = None**. Set **Clients = None** because Vault-Flow uses local client IDs. Restrict the agent's **Client access** to only the clients it should service. Then create a short-lived key for that agent in **Admin > Users > API Keys**. See ITFlow's [roles](https://docs.itflow.org/admin/roles), [key permissions](https://docs.itflow.org/api/permissions), and [API key instructions](https://docs.itflow.org/admin/api-keys). You do **not** need the separate credential-decryption password.
+2. In ITFlow, create a dedicated non-admin agent and role for this key. Set **Support = Modify**; set **Credentials, Sales, Financial, Purchasing, Reports, and AI = None**. Set **Clients = None** because Vault-Flow uses local client IDs. Restrict the agent's **Client access** to only the clients it should service. On the agent's **Sign in** tab, turn on **API / service account** so it cannot sign in through a browser. Then create an expiring key for that agent in **Admin > Users > API Keys**. See ITFlow's [service-account instructions](https://docs.itflow.org/admin/users), [roles](https://docs.itflow.org/admin/roles), [key permissions](https://docs.itflow.org/api/permissions), and [API key instructions](https://docs.itflow.org/admin/api-keys). You do **not** need the separate credential-decryption password.
 3. Run `cp config.example.toml config.toml` in the repo. Set `base_url` to your ITFlow instance and paste the key into `api_key`.
 4. Optionally add client-name-to-ID aliases under `[clients]` in `config.toml`; otherwise use `--client-id`. Find the IDs in ITFlow's client pages. Run `chmod 600 config.toml`. The filled-in `config.toml` is ignored by Git and stays in your local working folder.
 
 ### What the boundary guarantees
 
 ITFlow enforces the key's agent role and client access on the server. With the role above, a bypassed CLI still cannot call the Credentials, Sales, or Financial APIs with this key. Vault-Flow itself also rejects every endpoint outside tickets and internal ticket notes and omits unrelated fields from its JSON output. The key should have an expiry date and be revoked when retired.
+
+After setup, **Admin > Users > API Keys** shows the key's recent calls by endpoint. Review that list for non-ticket routes and revoke the key if its activity is unexpected. This is detection and response, not an endpoint restriction.
 
 **The same-account setup is not a strict ticket-only security boundary.** ITFlow's Support permission also covers assets, documents, licenses, and other support records. ITFlow does not offer a separate ticket-only API-key scope. An agent or other process running as the same OS user can read `config.toml` and reuse the key outside Vault-Flow; `chmod 600` only keeps out other OS users. Vault-Flow intentionally uses this simpler deployment, with ITFlow role restrictions and the CLI allowlist as layered controls. Do not describe the key itself as ticket-only or claim that the CLI makes out-of-scope access impossible.
 
