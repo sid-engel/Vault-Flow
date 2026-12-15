@@ -88,7 +88,10 @@ class VaultFlowTests(unittest.TestCase):
         request = opener.requests[0]
         self.assertEqual(request.full_url, "https://itflow.example.com/api/v1/tickets/create.php")
         self.assertEqual(request.get_header("X-api-key"), "test-key")
+        self.assertEqual(request.get_header("User-agent"), "Vault-Flow/0.1")
         self.assertNotIn("test-key", request.full_url)
+        self.assertEqual(json.loads(request.data)["api_key"], "test-key")
+        self.assertEqual(json.loads(request.data)["ticket_subject"], "Test")
         with self.assertRaises(VaultFlowError):
             api.request("POST", "invoices/create.php", payload={"client_id": 7})
         with self.assertRaises(VaultFlowError):
@@ -106,6 +109,9 @@ class VaultFlowTests(unittest.TestCase):
         with self.assertRaises(VaultFlowError):
             api.request("GET", "tasks/read.php", params={"ticket_id": 11})
         self.assertEqual(len(opener.requests), 1)
+        api.request("GET", "tickets/read.php", params={"ticket_id": 11})
+        self.assertEqual(opener.requests[1].get_method(), "GET")
+        self.assertEqual(json.loads(opener.requests[1].data), {"api_key": "test-key"})
 
     def test_client_lookup_is_local_only(self):
         self.assertEqual(self.service.client(client_name="example co"), {"client_id": 7, "client_name": "Example Co"})

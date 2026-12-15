@@ -1,7 +1,8 @@
 """Narrow ITFlow API client and ticket workflow.
 
 Only endpoint and field allowlists in this file can reach the network. The API
-key is never included in an exception, URL, or output object.
+key is never included in an exception, URL, or output object. ITFlow accepts it
+in a JSON body when the web server does not forward X-API-Key.
 """
 
 from __future__ import annotations
@@ -116,7 +117,9 @@ class ITFlowAPI:
         url = self.config.base_url + "/api/v1/" + endpoint
         if params:
             url += "?" + urllib.parse.urlencode(params)
-        body = None if method == "GET" else json.dumps(payload).encode("utf-8")
+        # ITFlow's JSON-body auth fallback is needed when a proxy drops X-API-Key.
+        # Validate caller fields first, then add the transport-only API key.
+        body = json.dumps({**(payload or {}), "api_key": self.config.api_key}).encode("utf-8")
         request = urllib.request.Request(
             url,
             data=body,
@@ -124,7 +127,8 @@ class ITFlowAPI:
             headers={
                 "X-API-Key": self.config.api_key,
                 "Accept": "application/json",
-                **({"Content-Type": "application/json"} if body is not None else {}),
+                "User-Agent": "Vault-Flow/0.1",
+                "Content-Type": "application/json",
             },
         )
         try:
@@ -135,6 +139,8 @@ class ITFlowAPI:
         except urllib.error.HTTPError as exc:
             if 300 <= exc.code < 400:
                 raise VaultFlowError("ITFlow redirected the API request; check base_url") from exc
+            if exc.code == 401:
+                raise VaultFlowError("ITFlow returned HTTP 401: check that config.toml has the API key (not the credential-decryption password) and that the key is active") from exc
             detail = ""
             try:
                 detail = json.loads(exc.read(4096)).get("message", "")
