@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from .core import Config, ITFlowAPI, TicketService, VaultFlowError
+from .core import Config, ITFlowAPI, TicketService, VaultFlowError, plain_text
 
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config.toml"
@@ -25,6 +25,14 @@ def _text_selector(parser: argparse.ArgumentParser, label: str) -> None:
     group.add_argument(f"--{label}-file", metavar="PATH", help="Read text from PATH, or - for stdin")
 
 
+def _brief(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--brief", action="store_true", help="Plain-text details and notes, cut to 500 characters")
+
+
+def _briefed(rows, field):
+    return [{**row, field: plain_text(row.get(field))} if field in row else row for row in rows]
+
+
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(prog="vault-flow", description="Ticket-only ITFlow CLI. Writes require --apply; output is JSON.")
     root.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Local TOML config file")
@@ -40,8 +48,12 @@ def parser() -> argparse.ArgumentParser:
     listing = ticket_sub.add_parser("list", help="List a client's tickets")
     _client_selector(listing)
     listing.add_argument("--limit", type=int, default=50, help="Number to show; default 50")
+    listing.add_argument("--open", action="store_true", help="Leave out Resolved and Closed tickets")
+    listing.add_argument("--newest", action="store_true", help="Newest first (ITFlow returns oldest first)")
+    _brief(listing)
     show = ticket_sub.add_parser("show", help="Show one ticket")
     show.add_argument("ticket_id", type=int)
+    _brief(show)
     create = ticket_sub.add_parser("create", help="Create a ticket, after a duplicate check")
     _client_selector(create)
     create.add_argument("--subject", required=True)
@@ -62,6 +74,7 @@ def parser() -> argparse.ArgumentParser:
     note_sub = notes.add_subparsers(dest="command", required=True)
     note_list = note_sub.add_parser("list", help="List internal notes on a ticket")
     note_list.add_argument("ticket_id", type=int)
+    _brief(note_list)
     add = note_sub.add_parser("add", help="Add an internal note, optionally moving ticket status")
     add.add_argument("ticket_id", type=int)
     _text_selector(add, "text")
@@ -96,9 +109,13 @@ def execute(args, service: TicketService):
             if not 1 <= args.limit <= 1000:
                 raise VaultFlowError("limit must be between 1 and 1000")
             client = service.client(client_id=args.client_id, client_name=args.client)
-            return {"client": client, **service.ticket_listing(client["client_id"], limit=args.limit)}
+            listing = service.ticket_listing(client["client_id"], limit=args.limit, open_only=args.open, newest=args.newest)
+            if args.brief:
+                listing["tickets"] = _briefed(listing["tickets"], "ticket_details")
+            return {"client": client, **listing}
         if args.command == "show":
-            return {"ticket": service.ticket(args.ticket_id)}
+            ticket = service.ticket(args.ticket_id)
+            return {"ticket": _briefed([ticket], "ticket_details")[0] if args.brief else ticket}
         if args.command == "create":
             client = service.client(client_id=args.client_id, client_name=args.client)
             result = service.create_ticket(
@@ -110,7 +127,8 @@ def execute(args, service: TicketService):
             return service.update_ticket(args.ticket_id, subject=args.subject, details=_file_or_text(args, "details"), priority=args.priority, apply=args.apply)
     if args.area == "notes":
         if args.command == "list":
-            return {"notes": service.notes(args.ticket_id)}
+            notes = service.notes(args.ticket_id)
+            return {"notes": _briefed(notes, "ticket_reply") if args.brief else notes}
         if args.command == "add":
             return service.add_note(args.ticket_id, _file_or_text(args, "text"), apply=args.apply, status=args.status)
     raise VaultFlowError("Unknown command")

@@ -38,9 +38,11 @@ Update and note previews include the ticket's current reference and subject in `
 
 Ticket lists include the effective `limit` (default 50) and a `has_more` flag that reports whether an additional ticket was found. Tickets can shift between paged requests.
 
+ITFlow returns a client's tickets oldest first, with no status filter. `--open` leaves out Resolved and Closed tickets (custom statuses count as open), and `--newest` sorts newest first. Either flag makes the CLI read all of the client's tickets (up to 10,000) and filter locally, and the output adds `open_only` and `newest_first`. `--brief` on `tickets list`, `tickets show`, and `notes list` turns ticket details and note HTML into plain text cut to 500 characters, which keeps agent context small. Writes always send the full text.
+
 ```bash
 ./vault-flow clients find "Example Co"
-./vault-flow tickets list --client "Example Co"
+./vault-flow tickets list --client "Example Co" --open --newest --brief
 ./vault-flow tickets show 42
 
 # Exact-subject active ticket matches are blocked to avoid duplicate creation.
@@ -58,7 +60,7 @@ Ticket lists include the effective `limit` (default 50) and a `has_more` flag th
 
 `--client` matches a local `[clients]` alias ignoring case; `clients find` only reads local config. `--client-id` accepts a numeric ITFlow ID, with `0` for an internal ticket. `--details-file -` and `--text-file -` read standard input, which is useful when an agent prepares a short summary from a vault note. Text is HTML-escaped before ITFlow receives it. `--status` on an internal note can set `open`, `on-hold`, or `resolved`; it never changes the note to a public reply. The tool does not set ticket billable flags or reply time worked. ITFlow's own ticket defaults still apply to a newly created ticket.
 
-The duplicate check looks for the same subject, ignoring case, on any ticket that is not closed for that client. If the match is intentional, add `--allow-duplicate`. Exit status is `0` for success or preview, `2` for an error, and `3` when creation is blocked by a possible duplicate. A transport failure, HTTP 5xx, or invalid write acknowledgement produces the warning `The write may have succeeded. Check ITFlow before retrying.` The CLI never retries a write automatically.
+The duplicate check looks for the same subject, ignoring case, on any ticket that is not closed for that client. If the match is intentional, add `--allow-duplicate`. Exit status is `0` for success or preview, `2` for an error, and `3` when creation is blocked by a possible duplicate. ITFlow 26.12 and later acknowledge a ticket update with a row count instead of a data list. Vault-Flow accepts a positive count as success for updates only. A transport failure, HTTP 5xx, or invalid write acknowledgement produces the warning `The write may have succeeded. Check ITFlow before retrying.` The CLI never retries a write automatically.
 
 Ticket tasks are not part of this release. Some ITFlow installs do not expose the documented `tasks/read.php` endpoint. The ticket and internal-note routes were checked for presence on the development instance, but authenticated calls still require a configured key.
 

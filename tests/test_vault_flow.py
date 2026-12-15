@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 from pathlib import Path
 
 from vault_flow.cli import main
-from vault_flow.core import WRITE_WARNING, Config, ITFlowAPI, TicketService, VaultFlowError
+from vault_flow.core import WRITE_WARNING, Config, ITFlowAPI, TicketService, VaultFlowError, plain_text
 
 
 def ticket(ticket_id, subject, status="2", client_id="7"):
@@ -85,7 +85,9 @@ NOTE = ["notes", "add", "1042", "--text", "Checked", "--status", "resolved"]
 LIST = ["tickets", "list", "--client", "Example Dental"]
 
 
-class HardeningTests(unittest.TestCase):
+class WireTestCase(unittest.TestCase):
+    """Real service and API client over a fake opener; shared helpers."""
+
     def setUp(self):
         self.config = Config("https://itflow.example.com", "fake-key-123", {"Example Dental": 7})
         self.ticket = {**ticket(1042, "Printer offline"), "ticket_prefix": "TKT-"}
@@ -140,6 +142,8 @@ class HardeningTests(unittest.TestCase):
     def methods(self):
         return [request.get_method() for request in self.opener.requests]
 
+
+class HardeningTests(WireTestCase):
     def test_update_preview_shows_current_subject_priority_and_missing_field(self):
         for priority in ("Medium", None):
             with self.subTest(priority=priority):
@@ -298,6 +302,77 @@ class HardeningTests(unittest.TestCase):
         self.assertEqual(self.success(["notes", "list", "1042"]), {"notes": []})
 
 
+class ITFlow2612Tests(WireTestCase):
+    """Behavior added for ITFlow 26.12 response shapes and agent-friendly listing."""
+
+    def test_count_only_update_acknowledgement_is_success(self):
+        for body in (b'{"success":"True","count":1}', b'{"success":"True","count":"1"}'):
+            with self.subTest(body=body):
+                self.opener.requests.clear()
+                self.post_response = body
+                result = self.success([*UPDATE, "--apply"])
+                self.assertEqual(result, {"updated": {"ticket_id": 1042, "reference": "TKT-1042"}})
+                self.assertEqual(self.methods(), ["GET", "POST"])
+
+    def test_count_only_acknowledgement_stays_uncertain_when_not_positive_or_not_update(self):
+        cases = [
+            (UPDATE, b'{"success":"True","count":0}'),
+            (UPDATE, b'{"success":"True","count":"0"}'),
+            (UPDATE, b'{"success":"True","count":true}'),
+            (UPDATE, b'{"success":"True","count":-1}'),
+            (UPDATE, b'{"success":"True","count":"1","data":{}}'),
+            (CREATE, b'{"success":"True","count":1}'),
+            (NOTE, b'{"success":"True","count":1}'),
+        ]
+        self.rows = []
+        for args, body in cases:
+            with self.subTest(command=args[:2], body=body):
+                self.opener.requests.clear()
+                self.post_response = body
+                self.assertTrue(self.error([*args, "--apply"]).endswith(WRITE_WARNING))
+                self.assertEqual(self.methods(), ["GET", "POST"])
+
+    def test_open_newest_listing_filters_resolved_closed_and_sorts(self):
+        self.rows = [ticket(1, "a", "5"), ticket(2, "b", "2"), ticket(3, "c", "4"),
+                     ticket(4, "d", "9"), ticket(5, "e", "1"), ticket(6, "f", "3")]
+        result = self.success([*LIST, "--open", "--newest"])
+        self.assertEqual([t["ticket_id"] for t in result["tickets"]], ["6", "5", "4", "2"])
+        self.assertEqual((result["has_more"], result["open_only"], result["newest_first"]), (False, True, True))
+        result = self.success([*LIST, "--open", "--newest", "--limit", "2"])
+        self.assertEqual([t["ticket_id"] for t in result["tickets"]], ["6", "5"])
+        self.assertIs(result["has_more"], True)
+        result = self.success([*LIST, "--newest", "--limit", "3"])
+        self.assertEqual([t["ticket_id"] for t in result["tickets"]], ["6", "5", "4"])
+        self.assertIs(result["has_more"], True)
+
+    def test_open_listing_scans_past_first_page(self):
+        self.rows = [ticket(i, f"Old {i}", "5") for i in range(1, 151)] + [ticket(151, "Live", "2")]
+        result = self.success([*LIST, "--open"])
+        self.assertEqual([t["ticket_id"] for t in result["tickets"]], ["151"])
+        self.assertEqual(self.methods(), ["GET", "GET"])
+
+    def test_default_listing_unchanged(self):
+        self.rows = [ticket(1, "a", "5"), ticket(2, "b", "2")]
+        result = self.success(LIST)
+        self.assertEqual(set(result), {"client", "tickets", "limit", "has_more"})
+        self.assertEqual([t["ticket_id"] for t in result["tickets"]], ["1", "2"])
+
+    def test_brief_show_strips_html_and_truncates(self):
+        self.ticket = {**self.ticket, "ticket_details": "<p>Printer &amp; scanner</p><br><p>" + "x" * 600 + "</p>"}
+        details = self.success(["tickets", "show", "1042", "--brief"])["ticket"]["ticket_details"]
+        self.assertTrue(details.startswith("Printer & scanner\nxxx"))
+        self.assertNotIn("<", details)
+        self.assertEqual(len(details), 501)
+        self.assertTrue(details.endswith("…"))
+        full = self.success(["tickets", "show", "1042"])["ticket"]["ticket_details"]
+        self.assertTrue(full.startswith("<p>Printer &amp; scanner</p>"))
+
+    def test_plain_text_handles_non_strings_and_short_text(self):
+        self.assertIsNone(plain_text(None))
+        self.assertEqual(plain_text("<p>Done</p>"), "Done")
+        self.assertEqual(plain_text("a<br/>b<BR>c"), "a\nb\nc")
+
+
 class VaultFlowTests(unittest.TestCase):
     def setUp(self):
         self.api = FakeAPI()
@@ -398,6 +473,13 @@ class VaultFlowTests(unittest.TestCase):
         notes = self.service.notes(11)
         self.assertEqual(notes[0]["ticket_reply_id"], "4")
         self.assertNotIn("ticket_reply_time_worked", notes[0])
+
+    def test_brief_notes_list(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = main(["notes", "list", "11", "--brief"], service=self.service)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output.getvalue())["notes"][0]["ticket_reply"], "Done")
 
     def test_cli_previews_then_applies(self):
         output = io.StringIO()

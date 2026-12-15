@@ -92,6 +92,29 @@ POST_FIELDS = {
     "tickets/update.php": frozenset({"client_id", "ticket_id", "ticket_subject", "ticket_details", "ticket_priority"}),
     "ticket_replies/create.php": frozenset({"client_id", "ticket_id", "ticket_reply", "ticket_reply_type", "ticket_status"}),
 }
+COUNT_ONLY_WRITES = frozenset({"tickets/update.php"})
+
+# ITFlow's fixed status IDs; custom statuses use other IDs and count as open.
+STATUS_RESOLVED = "4"
+STATUS_CLOSED = "5"
+BRIEF_TEXT_LIMIT = 500
+
+
+def positive_count(value: Any) -> bool:
+    if type(value) is int:
+        return value > 0
+    return isinstance(value, str) and value.isdigit() and int(value) > 0
+
+
+def plain_text(value: Any, limit: int = BRIEF_TEXT_LIMIT) -> Any:
+    """Reduce ITFlow's HTML to short plain text for agent-friendly output."""
+    if not isinstance(value, str):
+        return value
+    text = re.sub(r"(?i)<br\s*/?>|</p\s*>|</div\s*>|</li\s*>", "\n", value)
+    text = html.unescape(re.sub(r"<[^>]*>", "", text))
+    text = "\n".join(" ".join(line.split()) for line in text.splitlines())
+    text = re.sub(r"\n{2,}", "\n", text).strip()
+    return text if len(text) <= limit else text[:limit].rstrip() + "…"
 
 
 class ITFlowAPI:
@@ -177,6 +200,9 @@ class ITFlowAPI:
                 return {"data": []}
             raise VaultFlowError(f"ITFlow API rejected request: {message}")
         if not isinstance(answer.get("data"), list):
+            # ITFlow 26.12+ answers a successful update with a row count and no data list.
+            if endpoint in COUNT_ONLY_WRITES and "data" not in answer and positive_count(answer.get("count")):
+                return answer
             if method == "POST":
                 raise VaultFlowError(
                     f"ITFlow acknowledged the write but returned an invalid result. {WRITE_WARNING}"
@@ -287,9 +313,18 @@ class TicketService:
                 raise VaultFlowError("Ticket list exceeds safe paging limit; narrow the client scope")
             offset += requested
 
-    def ticket_listing(self, client_id: int, *, limit: int) -> dict[str, Any]:
-        tickets = self.tickets(client_id, limit=limit + 1)
-        return {"tickets": tickets[:limit], "limit": limit, "has_more": len(tickets) > limit}
+    def ticket_listing(self, client_id: int, *, limit: int, open_only: bool = False, newest: bool = False) -> dict[str, Any]:
+        if not (open_only or newest):
+            tickets = self.tickets(client_id, limit=limit + 1)
+            return {"tickets": tickets[:limit], "limit": limit, "has_more": len(tickets) > limit}
+        # ITFlow lists oldest first with no status filter, so scan everything and filter here.
+        tickets = self.tickets(client_id)
+        if open_only:
+            tickets = [t for t in tickets if str(t.get("ticket_status")) not in (STATUS_RESOLVED, STATUS_CLOSED)]
+        if newest:
+            tickets.sort(key=lambda t: int(t["ticket_id"]) if str(t.get("ticket_id", "")).isdigit() else 0, reverse=True)
+        return {"tickets": tickets[:limit], "limit": limit, "has_more": len(tickets) > limit,
+                "open_only": open_only, "newest_first": newest}
 
     def notes(self, ticket_id: int) -> list[dict[str, Any]]:
         ticket = self.ticket(ticket_id)
