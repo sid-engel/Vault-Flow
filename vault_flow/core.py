@@ -8,6 +8,7 @@ in a JSON body when the web server does not forward X-API-Key.
 from __future__ import annotations
 
 import html
+import http.client
 import json
 import re
 import tomllib
@@ -21,6 +22,10 @@ from typing import Any
 
 class VaultFlowError(Exception):
     """A safe error suitable for the CLI to show."""
+
+
+WRITE_WARNING = "The write may have succeeded. Check ITFlow before retrying."
+TRANSPORT_ERRORS = (OSError, http.client.HTTPException)
 
 
 @dataclass(frozen=True)
@@ -131,6 +136,7 @@ class ITFlowAPI:
                 "Content-Type": "application/json",
             },
         )
+        write_warning = f". {WRITE_WARNING}" if method == "POST" else ""
         try:
             with self.opener.open(request, timeout=20) as response:
                 raw = response.read(2_000_001)
@@ -144,22 +150,28 @@ class ITFlowAPI:
             detail = ""
             try:
                 detail = json.loads(exc.read(4096)).get("message", "")
-            except (ValueError, AttributeError):
+            except (ValueError, AttributeError, RecursionError, *TRANSPORT_ERRORS):
                 pass
             detail = str(detail).replace(self.config.api_key, "[redacted]")
-            raise VaultFlowError(f"ITFlow API returned HTTP {exc.code}: {detail or 'request failed'}") from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            warning = write_warning if 500 <= exc.code < 600 else ""
+            cause = f"ITFlow API returned HTTP {exc.code}: {detail or 'request failed'}"
+            raise VaultFlowError(cause.rstrip(".") + warning if warning else cause) from exc
+        except TRANSPORT_ERRORS as exc:
             reason = str(getattr(exc, "reason", exc)).replace(self.config.api_key, "[redacted]")
-            raise VaultFlowError(f"Could not reach ITFlow: {reason}") from exc
+            cause = f"Could not reach ITFlow: {reason}"
+            raise VaultFlowError(cause.rstrip(".") + write_warning if write_warning else cause) from exc
         if len(raw) > 2_000_000:
-            raise VaultFlowError("ITFlow response was unexpectedly large")
+            raise VaultFlowError("ITFlow response was unexpectedly large" + write_warning)
         try:
             answer = json.loads(raw)
-        except (UnicodeError, ValueError) as exc:
-            raise VaultFlowError("ITFlow returned a non-JSON response") from exc
+        except (ValueError, RecursionError) as exc:
+            raise VaultFlowError("ITFlow returned a non-JSON response" + write_warning) from exc
         if not isinstance(answer, dict):
-            raise VaultFlowError("ITFlow returned an invalid response")
-        if answer.get("success") != "True":
+            raise VaultFlowError("ITFlow returned an invalid response" + write_warning)
+        success = answer.get("success")
+        if method == "POST" and success not in ("True", "False"):
+            raise VaultFlowError("ITFlow returned an invalid success flag" + write_warning)
+        if success != "True":
             message = str(answer.get("message") or "request failed").replace(self.config.api_key, "[redacted]")
             if method == "GET" and "No resource" in message:
                 return {"data": []}
@@ -167,8 +179,7 @@ class ITFlowAPI:
         if not isinstance(answer.get("data"), list):
             if method == "POST":
                 raise VaultFlowError(
-                    "ITFlow acknowledged the write but returned an invalid result; "
-                    "the write may have succeeded. Check ITFlow before retrying."
+                    f"ITFlow acknowledged the write but returned an invalid result. {WRITE_WARNING}"
                 )
             raise VaultFlowError("ITFlow response is missing data list")
         return answer
@@ -190,11 +201,13 @@ def write_insert_id(answer: dict[str, Any], name: str) -> int:
         rows = answer["data"]
         if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
             raise ValueError("missing result row")
-        return positive_id(rows[0]["insert_id"], name)
+        insert_id = rows[0]["insert_id"]
+        if type(insert_id) not in (int, str):
+            raise ValueError("invalid insert ID")
+        return positive_id(insert_id, name)
     except (KeyError, TypeError, ValueError, VaultFlowError) as exc:
         raise VaultFlowError(
-            "ITFlow acknowledged the write but returned an invalid result; "
-            "the write may have succeeded. Check ITFlow before retrying."
+            f"ITFlow acknowledged the write but returned an invalid result. {WRITE_WARNING}"
         ) from exc
 
 
@@ -274,6 +287,10 @@ class TicketService:
                 raise VaultFlowError("Ticket list exceeds safe paging limit; narrow the client scope")
             offset += requested
 
+    def ticket_listing(self, client_id: int, *, limit: int) -> dict[str, Any]:
+        tickets = self.tickets(client_id, limit=limit + 1)
+        return {"tickets": tickets[:limit], "limit": limit, "has_more": len(tickets) > limit}
+
     def notes(self, ticket_id: int) -> list[dict[str, Any]]:
         ticket = self.ticket(ticket_id)
         result: list[dict[str, Any]] = []
@@ -319,6 +336,8 @@ class TicketService:
             raise VaultFlowError("Specify at least one ticket field to update")
         plan = {"action": "update_ticket", "ticket_id": ticket_id, "client_id": ticket["ticket_client_id"], "changes": changes}
         if not apply:
+            plan["target"] = {"reference": ticket["reference"], "subject": ticket.get("ticket_subject")}
+            plan["current"] = {field: ticket.get(field) for field in changes}
             return {"preview": plan}
         self.api.request("POST", "tickets/update.php", payload={"ticket_id": ticket_id, "client_id": ticket["ticket_client_id"], **changes})
         return {"updated": {"ticket_id": ticket_id, "reference": ticket["reference"]}}
@@ -333,6 +352,7 @@ class TicketService:
             raise VaultFlowError("status must be open, on-hold, or resolved")
         plan = {"action": "add_internal_note", "ticket_id": ticket_id, "client_id": ticket["ticket_client_id"], "note": text, "status": status}
         if not apply:
+            plan["target"] = {"reference": ticket["reference"], "subject": ticket.get("ticket_subject")}
             return {"preview": plan}
         payload = {"ticket_id": ticket_id, "client_id": ticket["ticket_client_id"], "ticket_reply": render_text(text), "ticket_reply_type": "Internal"}
         if status is not None:

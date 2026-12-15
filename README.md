@@ -34,6 +34,10 @@ You can run `./vault-flow` from any directory or install the command with `pytho
 
 Every command returns JSON. Read commands run immediately. Write commands **preview by default** and perform the write only with `--apply`. An agent should inspect the preview, then run the same command with `--apply` when that write is authorized. Vault-Flow returns a ticket reference or record ID; it does not edit vault notes itself.
 
+Update and note previews include the ticket's current reference and subject in `preview.target`. Update previews also show the previous value of each changed field in `preview.current`, with `null` for fields missing from the ticket response. These values are a snapshot. Applying the update does not detect edits made after that preview.
+
+Ticket lists include the effective `limit` (default 50) and a `has_more` flag that reports whether an additional ticket was found. Tickets can shift between paged requests.
+
 ```bash
 ./vault-flow clients find "Example Co"
 ./vault-flow tickets list --client "Example Co"
@@ -54,7 +58,7 @@ Every command returns JSON. Read commands run immediately. Write commands **prev
 
 `--client` matches a local `[clients]` alias ignoring case; `clients find` only reads local config. `--client-id` accepts a numeric ITFlow ID, with `0` for an internal ticket. `--details-file -` and `--text-file -` read standard input, which is useful when an agent prepares a short summary from a vault note. Text is HTML-escaped before ITFlow receives it. `--status` on an internal note can set `open`, `on-hold`, or `resolved`; it never changes the note to a public reply. The tool does not set ticket billable flags or reply time worked. ITFlow's own ticket defaults still apply to a newly created ticket.
 
-The duplicate check looks for the same subject, ignoring case, on any ticket that is not closed for that client. If the match is intentional, add `--allow-duplicate`. Exit status is `0` for success or preview, `2` for an error, and `3` when creation is blocked by a possible duplicate. A write request is not automatically retried after a network error, because the server may have completed it; check ITFlow before trying again.
+The duplicate check looks for the same subject, ignoring case, on any ticket that is not closed for that client. If the match is intentional, add `--allow-duplicate`. Exit status is `0` for success or preview, `2` for an error, and `3` when creation is blocked by a possible duplicate. A transport failure, HTTP 5xx, or invalid write acknowledgement produces the warning `The write may have succeeded. Check ITFlow before retrying.` The CLI never retries a write automatically.
 
 Ticket tasks are not part of this release. Some ITFlow installs do not expose the documented `tasks/read.php` endpoint. The ticket and internal-note routes were checked for presence on the development instance, but authenticated calls still require a configured key.
 

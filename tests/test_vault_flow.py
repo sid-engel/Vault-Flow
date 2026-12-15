@@ -1,12 +1,15 @@
 import contextlib
+import http.client
 import io
 import json
 import tempfile
 import unittest
+import urllib.error
+from urllib.parse import parse_qs, urlsplit
 from pathlib import Path
 
 from vault_flow.cli import main
-from vault_flow.core import Config, ITFlowAPI, TicketService, VaultFlowError
+from vault_flow.core import WRITE_WARNING, Config, ITFlowAPI, TicketService, VaultFlowError
 
 
 def ticket(ticket_id, subject, status="2", client_id="7"):
@@ -49,9 +52,14 @@ class WireResponse:
         return self
 
     def __exit__(self, *_):
+        self.close()
+
+    def close(self):
         pass
 
     def read(self, *_):
+        if isinstance(self.data, Exception):
+            raise self.data
         return self.data
 
 
@@ -62,7 +70,232 @@ class FakeOpener:
 
     def open(self, request, timeout):
         self.requests.append(request)
-        return WireResponse(self.response)
+        response = self.response(request) if callable(self.response) else self.response
+        return WireResponse(response)
+
+
+def wire_answer(data):
+    return json.dumps({"success": "True", "data": data}).encode()
+
+
+EMPTY_WIRE_ANSWER = b'{"success":"False","message":"No resource (for this client and company) with the specified parameter(s)."}'
+CREATE = ["tickets", "create", "--client", "Example Dental", "--subject", "Printer offline", "--details", "Needs help"]
+UPDATE = ["tickets", "update", "1042", "--subject", "Printer repaired", "--priority", "High"]
+NOTE = ["notes", "add", "1042", "--text", "Checked", "--status", "resolved"]
+LIST = ["tickets", "list", "--client", "Example Dental"]
+
+
+class HardeningTests(unittest.TestCase):
+    def setUp(self):
+        self.config = Config("https://itflow.example.com", "fake-key-123", {"Example Dental": 7})
+        self.ticket = {**ticket(1042, "Printer offline"), "ticket_prefix": "TKT-"}
+        self.rows = [self.ticket]
+        self.read_failure = None
+        self.post_response = wire_answer([{"insert_id": 12}])
+        self.opener = FakeOpener(self.response_for)
+        self.api = ITFlowAPI(self.config, self.opener)
+        self.service = TicketService(self.api, clients=self.config.clients)
+
+    def response_for(self, request):
+        parsed = urlsplit(request.full_url)
+        if request.get_method() == "POST":
+            if isinstance(self.post_response, urllib.error.HTTPError):
+                raise self.post_response
+            return self.post_response
+        if self.read_failure is not None:
+            if isinstance(self.read_failure, urllib.error.HTTPError):
+                raise self.read_failure
+            return self.read_failure
+        if parsed.path.endswith("/ticket_replies/read.php"):
+            return EMPTY_WIRE_ANSWER
+        self.assertTrue(parsed.path.endswith("/tickets/read.php"))
+        query = parse_qs(parsed.query)
+        if "ticket_id" in query:
+            rows = [self.ticket]
+        else:
+            offset = int(query.get("offset", ["0"])[0])
+            limit = int(query.get("limit", ["100"])[0])
+            rows = self.rows[offset:offset + limit]
+        return wire_answer(rows) if rows else EMPTY_WIRE_ANSWER
+
+    def cli(self, args):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = main(args, service=self.service)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def success(self, args):
+        code, stdout, stderr = self.cli(args)
+        self.assertEqual((code, stderr), (0, ""))
+        return json.loads(stdout)
+
+    def error(self, args):
+        code, stdout, stderr = self.cli(args)
+        self.assertEqual((code, stdout), (2, ""))
+        self.assertNotIn(self.config.api_key, stderr)
+        result = json.loads(stderr)
+        self.assertEqual(set(result), {"error"})
+        return result["error"]
+
+    def methods(self):
+        return [request.get_method() for request in self.opener.requests]
+
+    def test_update_preview_shows_current_subject_priority_and_missing_field(self):
+        for priority in ("Medium", None):
+            with self.subTest(priority=priority):
+                if priority is None:
+                    del self.ticket["ticket_priority"]
+                self.opener.requests.clear()
+                self.assertEqual(self.success(UPDATE), {"preview": {
+                    "action": "update_ticket", "ticket_id": 1042, "client_id": "7",
+                    "target": {"reference": "TKT-1042", "subject": "Printer offline"},
+                    "changes": {"ticket_subject": "Printer repaired", "ticket_priority": "High"},
+                    "current": {"ticket_subject": "Printer offline", "ticket_priority": priority},
+                }})
+                self.assertEqual(self.methods(), ["GET"])
+
+    def test_details_preview_shows_full_original_and_rendered_replacement(self):
+        original = "<p>" + ("Printer offline. " * 1500) + "</p>"
+        self.ticket["ticket_details"] = original
+        preview = self.success(["tickets", "update", "1042", "--details", "<check>\nDone"])["preview"]
+        self.assertEqual(preview["current"], {"ticket_details": original})
+        self.assertEqual(preview["changes"], {"ticket_details": "<p>&lt;check&gt;<br>Done</p>"})
+        self.assertEqual(self.methods(), ["GET"])
+
+    def test_note_preview_preserves_existing_keys_and_shows_target(self):
+        self.assertEqual(self.success(NOTE), {"preview": {
+            "action": "add_internal_note", "ticket_id": 1042, "client_id": "7",
+            "note": "Checked", "status": "resolved",
+            "target": {"reference": "TKT-1042", "subject": "Printer offline"},
+        }})
+        self.assertEqual(self.methods(), ["GET"])
+
+    def test_apply_preserves_update_and_note_payloads_and_results(self):
+        cases = [
+            (UPDATE, {"updated": {"ticket_id": 1042, "reference": "TKT-1042"}},
+             {"ticket_subject": "Printer repaired", "ticket_priority": "High"}),
+            (NOTE, {"added": {"ticket_id": 1042, "note_id": 12, "status": "resolved"}},
+             {"ticket_reply": "<p>Checked</p>", "ticket_reply_type": "Internal", "ticket_status": 4}),
+        ]
+        for args, result, fields in cases:
+            with self.subTest(command=args[:2]):
+                self.opener.requests.clear()
+                self.assertEqual(self.success([*args, "--apply"]), result)
+                self.assertEqual(self.methods(), ["GET", "POST"])
+                self.assertEqual(json.loads(self.opener.requests[-1].data), {
+                    "ticket_id": 1042, "client_id": "7", "api_key": self.config.api_key, **fields,
+                })
+
+    def http_error(self, status, body=b'{"success":"False","message":"Server rejected the request"}'):
+        error = urllib.error.HTTPError(self.config.base_url, status, "", {}, WireResponse(body))
+        self.addCleanup(error.close)
+        return error
+
+    def test_uncertain_writes_warn_after_exactly_one_post(self):
+        self.rows = []
+        cases = [
+            (CREATE, self.http_error(500, b'{"success":"False","message":"failed fake-key-123"}')),
+            (UPDATE, self.http_error(503)),
+            (NOTE, self.http_error(502, TimeoutError("read failed"))),
+            (NOTE, TimeoutError("read failed fake-key-123")),
+            (UPDATE, http.client.IncompleteRead(b"partial")),
+            (UPDATE, b"x" * 2_000_001),
+            (UPDATE, b"<html>failure</html>"),
+            (UPDATE, b"[" * 10_000),
+            (UPDATE, b"[]"),
+            (UPDATE, b'{"message":"No resource"}'),
+            (UPDATE, b'{"success":true}'),
+            (UPDATE, b'{"success":"Unknown"}'),
+            (UPDATE, b'{"success":"True"}'),
+            (UPDATE, b'{"success":"True","data":{}}'),
+            (CREATE, wire_answer([])),
+            (NOTE, wire_answer([{"insert_id": "bad"}])),
+            (NOTE, wire_answer([{"insert_id": 2.5}])),
+        ]
+        for index, (args, response) in enumerate(cases):
+            with self.subTest(case=index, command=args[:2]):
+                self.opener.requests.clear()
+                self.post_response = response
+                self.assertTrue(self.error([*args, "--apply"]).endswith(WRITE_WARNING))
+                self.assertEqual(self.methods(), ["GET", "POST"])
+
+    def test_connection_refused_warns_after_one_post(self):
+        def fail_to_open(request):
+            if request.get_method() == "POST":
+                raise urllib.error.URLError(ConnectionRefusedError("offline"))
+            return self.response_for(request)
+
+        self.opener.response = fail_to_open
+        self.assertTrue(self.error([*UPDATE, "--apply"]).endswith(WRITE_WARNING))
+        self.assertEqual(self.methods(), ["GET", "POST"])
+
+    def test_definite_write_failures_do_not_warn(self):
+        for response in (self.http_error(400), self.http_error(400, TimeoutError("read failed")),
+                         self.http_error(401), self.http_error(302),
+                         b'{"success":"False","message":"No resource"}'):
+            with self.subTest(response=response):
+                self.opener.requests.clear()
+                self.post_response = response
+                self.assertNotIn(WRITE_WARNING, self.error([*UPDATE, "--apply"]))
+                self.assertEqual(self.methods(), ["GET", "POST"])
+        self.opener.requests.clear()
+        self.assertNotIn(WRITE_WARNING, self.error(["tickets", "update", "1042", "--apply"]))
+        self.assertEqual(self.methods(), ["GET"])
+
+    def test_read_failures_do_not_warn_or_send_post(self):
+        for failure in (TimeoutError("read failed"), http.client.IncompleteRead(b"partial"),
+                        self.http_error(503, TimeoutError("read failed"))):
+            self.read_failure = failure
+            for args in (LIST, [*CREATE, "--apply"], [*UPDATE, "--apply"], [*NOTE, "--apply"]):
+                with self.subTest(failure=failure, command=args[:2]):
+                    self.opener.requests.clear()
+                    self.assertNotIn(WRITE_WARNING, self.error(args))
+                    self.assertEqual(self.methods(), ["GET"])
+
+    def test_list_accuracy_at_page_and_limit_boundaries(self):
+        for limit, total in ((50, 0), (50, 49), (50, 50), (50, 51), (100, 100), (100, 101), (1000, 1001)):
+            with self.subTest(limit=limit, total=total):
+                self.opener.requests.clear()
+                self.rows = [ticket(i, f"Example issue {i}") for i in range(1, total + 1)]
+                args = LIST if limit == 50 else [*LIST, "--limit", str(limit)]
+                result = self.success(args)
+                self.assertEqual(set(result), {"client", "tickets", "limit", "has_more"})
+                self.assertEqual(result["client"], {"client_id": 7, "client_name": "Example Dental"})
+                self.assertEqual(result["limit"], limit)
+                self.assertIs(result["has_more"], total > limit)
+                self.assertEqual([int(row["ticket_id"]) for row in result["tickets"]],
+                                 list(range(1, min(total, limit) + 1)))
+                queries = [parse_qs(urlsplit(request.full_url).query) for request in self.opener.requests]
+                offsets = list(range(0, min(total, limit) + 1, 100))
+                self.assertEqual([int(query["offset"][0]) for query in queries], offsets)
+                self.assertEqual([int(query["limit"][0]) for query in queries],
+                                 [min(100, limit + 1 - offset) for offset in offsets])
+
+    def test_list_extra_page_failure_discards_partial_output(self):
+        def fail_extra_page(request):
+            if parse_qs(urlsplit(request.full_url).query)["offset"] == ["100"]:
+                raise self.http_error(503)
+            return self.response_for(request)
+
+        self.opener.response = fail_extra_page
+        self.rows = [ticket(i, f"Example issue {i}") for i in range(1, 101)]
+        self.assertNotIn(WRITE_WARNING, self.error([*LIST, "--limit", "100"]))
+        self.assertEqual(self.methods(), ["GET", "GET"])
+
+    def test_duplicate_check_blocks_match_beyond_first_page(self):
+        self.rows = [ticket(i, f"Example issue {i}") for i in range(1, 101)] + [self.ticket]
+        code, stdout, stderr = self.cli([*CREATE, "--apply"])
+        self.assertEqual((code, stderr), (3, ""))
+        result = json.loads(stdout)
+        self.assertEqual(result["blocked"], "possible_duplicate")
+        self.assertEqual([row["reference"] for row in result["matches"]], ["TKT-1042"])
+        self.assertEqual(self.methods(), ["GET", "GET"])
+
+    def test_empty_reads_use_itflow_no_resource_shortcut(self):
+        self.rows = []
+        self.assertEqual(self.api.request("GET", "tickets/read.php", params={"client_id": 7}), {"data": []})
+        self.assertEqual(self.success(LIST)["tickets"], [])
+        self.assertEqual(self.success(["notes", "list", "1042"]), {"notes": []})
 
 
 class VaultFlowTests(unittest.TestCase):

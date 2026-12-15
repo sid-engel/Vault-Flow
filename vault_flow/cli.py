@@ -96,7 +96,7 @@ def execute(args, service: TicketService):
             if not 1 <= args.limit <= 1000:
                 raise VaultFlowError("limit must be between 1 and 1000")
             client = service.client(client_id=args.client_id, client_name=args.client)
-            return {"client": client, "tickets": service.tickets(client["client_id"], limit=args.limit)}
+            return {"client": client, **service.ticket_listing(client["client_id"], limit=args.limit)}
         if args.command == "show":
             return {"ticket": service.ticket(args.ticket_id)}
         if args.command == "create":
