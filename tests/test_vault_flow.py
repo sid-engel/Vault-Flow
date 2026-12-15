@@ -22,6 +22,7 @@ class FakeAPI:
     def __init__(self):
         self.calls = []
         self.ticket_rows = [ticket(11, "Printer offline")]
+        self.post_response = None
 
     def request(self, method, endpoint, *, params=None, payload=None):
         self.calls.append((method, endpoint, params, payload))
@@ -34,6 +35,8 @@ class FakeAPI:
         if endpoint == "ticket_replies/read.php":
             return {"data": [{"ticket_reply_id": "4", "ticket_reply": "<p>Done</p>", "ticket_reply_type": "Internal", "ticket_reply_time_worked": "01:00:00"}]}
         if method == "POST":
+            if self.post_response is not None:
+                return self.post_response
             return {"success": "True", "data": [{"insert_id": 88}], "ticket_reference": "TCK-88", "ticket_url": "https://guest.example/secret"}
         raise AssertionError((method, endpoint))
 
@@ -175,6 +178,35 @@ class VaultFlowTests(unittest.TestCase):
             code = main(["tickets", "create", "--client", "Example Co", "--subject", "New issue", "--details", "Needs help", "--apply"], service=self.service)
         self.assertEqual(code, 0)
         self.assertIn("created", json.loads(output.getvalue()))
+
+    def test_malformed_create_acknowledgement_does_not_suggest_retry(self):
+        for data in ([], [{}], [{"insert_id": "bad"}], [None]):
+            with self.subTest(data=data):
+                self.api.post_response = {"success": "True", "data": data}
+                with self.assertRaises(VaultFlowError) as caught:
+                    self.service.create_ticket(7, "New issue", "Needs help", apply=True)
+                self.assertIn("may have succeeded", str(caught.exception))
+                self.assertIn("Check ITFlow before retrying", str(caught.exception))
+
+    def test_malformed_note_acknowledgement_is_safe_cli_error(self):
+        self.api.post_response = {"success": "True", "data": []}
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            code = main(["notes", "add", "11", "--text", "Checked", "--apply"], service=self.service)
+        self.assertEqual(code, 2)
+        self.assertIn("may have succeeded", json.loads(output.getvalue())["error"])
+        self.assertEqual(len([call for call in self.api.calls if call[0] == "POST"]), 1)
+
+    def test_wire_rejects_malformed_successful_post_with_check_before_retry(self):
+        for answer in ({"success": "True"}, {"success": "True", "data": None}, {"success": "True", "data": {}}):
+            with self.subTest(answer=answer):
+                opener = FakeOpener(json.dumps(answer).encode())
+                api = ITFlowAPI(Config("https://itflow.example.com", "test-key"), opener)
+                with self.assertRaises(VaultFlowError) as caught:
+                    api.request("POST", "tickets/create.php", payload={"client_id": 7, "ticket_subject": "Test"})
+                self.assertIn("may have succeeded", str(caught.exception))
+                self.assertIn("Check ITFlow before retrying", str(caught.exception))
+                self.assertEqual(len(opener.requests), 1)
 
 
 if __name__ == "__main__":

@@ -47,7 +47,7 @@ Every command returns JSON. Read commands run immediately. Write commands **prev
 ./vault-flow tickets update 42 --priority High --apply
 
 ./vault-flow notes list 42
-./vault-flow notes add 42 --text-file findings.txt
+./vault-flow notes add 42 --text-file findings.txt --status resolved
 ./vault-flow notes add 42 --text-file findings.txt --status resolved --apply
 
 ```

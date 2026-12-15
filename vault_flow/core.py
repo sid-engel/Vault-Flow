@@ -165,6 +165,11 @@ class ITFlowAPI:
                 return {"data": []}
             raise VaultFlowError(f"ITFlow API rejected request: {message}")
         if not isinstance(answer.get("data"), list):
+            if method == "POST":
+                raise VaultFlowError(
+                    "ITFlow acknowledged the write but returned an invalid result; "
+                    "the write may have succeeded. Check ITFlow before retrying."
+                )
             raise VaultFlowError("ITFlow response is missing data list")
         return answer
 
@@ -177,6 +182,20 @@ def positive_id(value: Any, name: str, *, allow_zero: bool = False) -> int:
     if result < (0 if allow_zero else 1):
         raise VaultFlowError(f"{name} must be {'zero or greater' if allow_zero else 'positive'}")
     return result
+
+
+def write_insert_id(answer: dict[str, Any], name: str) -> int:
+    """Validate a write acknowledgement without suggesting a retry on bad data."""
+    try:
+        rows = answer["data"]
+        if not isinstance(rows, list) or not rows or not isinstance(rows[0], dict):
+            raise ValueError("missing result row")
+        return positive_id(rows[0]["insert_id"], name)
+    except (KeyError, TypeError, ValueError, VaultFlowError) as exc:
+        raise VaultFlowError(
+            "ITFlow acknowledged the write but returned an invalid result; "
+            "the write may have succeeded. Check ITFlow before retrying."
+        ) from exc
 
 
 def required_text(value: str | None, label: str, max_length: int = 20_000) -> str:
@@ -281,7 +300,7 @@ class TicketService:
         if not apply:
             return {"preview": plan}
         answer = self.api.request("POST", "tickets/create.php", payload={"client_id": client_id, "ticket_subject": subject, "ticket_details": render_text(details), "ticket_priority": priority})
-        return {"created": {"ticket_id": positive_id(answer["data"][0]["insert_id"], "ticket_id"), "reference": answer.get("ticket_reference")}}
+        return {"created": {"ticket_id": write_insert_id(answer, "ticket_id"), "reference": answer.get("ticket_reference")}}
 
     def update_ticket(self, ticket_id: int, *, subject: str | None = None, details: str | None = None, priority: str | None = None, apply: bool = False) -> dict[str, Any]:
         ticket = self.ticket(ticket_id)
@@ -319,4 +338,4 @@ class TicketService:
         if status is not None:
             payload["ticket_status"] = statuses[status]
         answer = self.api.request("POST", "ticket_replies/create.php", payload=payload)
-        return {"added": {"ticket_id": ticket_id, "note_id": answer["data"][0].get("insert_id"), "status": status}}
+        return {"added": {"ticket_id": ticket_id, "note_id": write_insert_id(answer, "note_id"), "status": status}}
