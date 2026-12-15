@@ -62,6 +62,8 @@ Ticket tasks are not part of this release. Some ITFlow installs do not expose th
 
 An agent with shell access can call the local `./vault-flow` command and parse its JSON result. [AGENTS.md](AGENTS.md) gives agents the tool boundary and the read, preview, apply sequence. The public tool reads only files explicitly passed to it. It does not scan a vault, sync all notes, or publish vault data.
 
+For a working vault pattern, see the [fictional Obsidian example](examples/obsidian-vault/README.md). It includes copyable vault agent instructions, a `/ticket` command document, and sample client/project notes. Adapt the clone path and your vault conventions, then register `/ticket` with your agent host if it requires explicit command registration. The example's calendar step is optional; a scheduled block should not be presented as measured work time.
+
 ## Development
 
 Run the offline tests with `python3 -m unittest discover -s tests -v`. Tests use fictional clients and an in-memory API double; they make no ITFlow writes. The implementation follows ITFlow's [API request format](https://docs.itflow.org/api/requests). There is no real API key or instance configuration in this repository.
