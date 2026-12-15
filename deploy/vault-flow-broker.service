@@ -1,0 +1,28 @@
+[Unit]
+Description=Vault-Flow isolated ticket broker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vaultflow
+Group=vaultflow
+WorkingDirectory=/opt/vault-flow
+RuntimeDirectory=vault-flow
+RuntimeDirectoryMode=0750
+UMask=0007
+ExecStart=/usr/bin/python3 -m vault_flow.broker --config /etc/vault-flow/config.toml --socket /run/vault-flow/broker.sock
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

@@ -14,6 +14,7 @@ dependencies = []
 
 [project.scripts]
 vault-flow = "vault_flow.cli:main"
+vault-flow-request = "vault_flow.broker_client:main"
 
 [tool.setuptools.packages.find]
 include = ["vault_flow*"]

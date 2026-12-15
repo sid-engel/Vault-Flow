@@ -20,7 +20,7 @@ The tool is ticketing-only. It does not call billing, client, or ITFlow credenti
 
 ITFlow enforces the key's agent role and client access on the server. With the role above, a bypassed CLI still cannot call the Credentials, Sales, or Financial APIs with this key. Vault-Flow itself also rejects every endpoint outside tickets and internal ticket notes and omits unrelated fields from its JSON output. The key should have an expiry date and be revoked when retired.
 
-**The current local setup is not a strict ticket-only security boundary.** ITFlow's Support permission also covers assets, documents, licenses, and other support records. ITFlow does not offer a separate ticket-only API-key scope. An agent or other process that can read `config.toml` can reuse the key to call those other Support endpoints directly; `chmod 600` keeps out other OS users, not processes running as the same user. For strict isolation, run a ticket-only broker under a separate OS account that alone can read the key, and grant the vault agent access only to the broker's narrow socket/command interface. The broker must enforce the endpoint, field, client, and output allowlists server-side; the agent must not be able to execute arbitrary code as the broker account or access its key. This isolation layer is not part of the current CLI.
+**The direct CLI is not a strict ticket-only security boundary.** ITFlow's Support permission also covers assets, documents, licenses, and other support records. ITFlow does not offer a separate ticket-only API-key scope. An agent or other process that can read `config.toml` can reuse the key to call those other Support endpoints directly; `chmod 600` keeps out other OS users, not processes running as the same user. For stronger isolation, run the included ticket broker under a separate OS account that alone can read the key, and grant the vault agent access only to its Unix socket. The broker enforces endpoint, field, and output allowlists and accepts no URL, path, or config input from the agent. It must be installed under a protected account as described below; simply running it as the agent's user adds no security.
 
 Ticket text and internal notes can themselves contain secrets typed by humans. Neither ITFlow roles nor an endpoint allowlist can guarantee that those ticket fields are free of sensitive information. Review ticket content before sending it to any agent.
 
@@ -52,11 +52,32 @@ Every command returns JSON. Read commands run immediately. Write commands **prev
 
 The duplicate check looks for the same subject, ignoring case, on any ticket that is not closed for that client. If the match is intentional, add `--allow-duplicate`. Exit status is `0` for success or preview, `2` for an error, and `3` when creation is blocked by a possible duplicate. A write request is not automatically retried after a network error, because the server may have completed it; check ITFlow before trying again.
 
+## Isolated broker deployment
+
+The broker is the stronger mode for agents with shell access. Install it as a **system service** under a dedicated `vaultflow` OS user, with the key outside the agent's home and repository. The direct-CLI setup steps that put a real key in the Git working folder do not apply to broker mode. The supplied [systemd unit](deploy/vault-flow-broker.service) is a template for a Linux installation. Have an administrator perform these steps after reviewing the unit and paths:
+
+1. Create the `vaultflow` system user/group with no interactive login, and add only the agent's OS user to the `vaultflow` group. The group grants access to the socket, not the key.
+2. Install the reviewed repository code to `/opt/vault-flow`, owned by root and not writable by the agent or `vaultflow`. Do not run the broker from a Git working tree the agent can edit; otherwise it could change the broker code and wait for a restart.
+3. Place the real config at `/etc/vault-flow/config.toml`, owned by `vaultflow:vaultflow`, mode `0600`; make `/etc/vault-flow` root-owned with mode `0750` and group `vaultflow`. Remove the real key from any agent-readable repo config and revoke any earlier key the agent could read. Do not store the credential-decryption password.
+4. Install and start `deploy/vault-flow-broker.service` as a system unit. It creates `/run/vault-flow/broker.sock` with mode `0660` in a `0750` directory. The agent's group membership may require a new login session before socket access works.
+5. Confirm the agent cannot read `/etc/vault-flow/config.toml` or edit `/opt/vault-flow`, but can connect to the socket. Keep the agent from using `sudo`, `su`, service management, or another route to become `vaultflow`. Review OS audit logs and ITFlow's key activity; rotate the key on suspected exposure.
+
+Send one JSON line to `/opt/vault-flow/vault-flow-request` on standard input. For example:
+
+```bash
+printf '%s\n' '{"op":"tickets.show","ticket_id":42}' | /opt/vault-flow/vault-flow-request
+printf '%s\n' '{"op":"tickets.create","client_id":7,"subject":"Printer offline","details":"Queue is stuck"}' | /opt/vault-flow/vault-flow-request
+```
+
+The second call is a preview; add `"apply":true` to perform a write. Allowed operations are `tickets.show`, `tickets.list`, `tickets.create`, `tickets.update`, `notes.list`, and `notes.add`. The broker accepts only documented fields for each operation. Client IDs are numeric; the caller supplies no file paths. Its output is the same sanitized ticket/note data as the direct CLI. The agent can still see whatever text humans placed in an authorized ticket or note.
+
+The broker's protection depends on OS account separation and ownership, as well as the restricted ITFlow role. It is not yet deployed or authenticated against an ITFlow instance by this repository. Run the offline tests before installing and validate with a deliberately scoped key and safe test ticket after installation.
+
 Ticket tasks are not part of this release. Some ITFlow installs do not expose the documented `tasks/read.php` endpoint. The ticket and internal-note routes were checked for presence on the development instance, but authenticated calls still require a configured key.
 
 ## Agent integration
 
-An agent with shell access can call the local `./vault-flow` command and parse its JSON result. [AGENTS.md](AGENTS.md) gives agents the tool boundary and the read, preview, apply sequence. The public tool reads only files explicitly passed to it. It does not scan a vault, sync all notes, or publish vault data.
+An agent with shell access can call the local `./vault-flow` command in direct mode or `vault-flow-request` when the isolated broker is deployed. [AGENTS.md](AGENTS.md) gives agents the tool boundary and the read, preview, apply sequence. The public tool reads only files explicitly passed to it. It does not scan a vault, sync all notes, or publish vault data.
 
 ## Development
 
