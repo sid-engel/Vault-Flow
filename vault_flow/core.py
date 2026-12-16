@@ -82,12 +82,17 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 GET_ENDPOINTS = {
     "tickets/read.php",
     "ticket_replies/read.php",
+    "clients/read.php",
 }
 GET_FIELDS = {
+    # Client reads exist only to turn a name into an ID; see safe_client().
+    "clients/read.php": frozenset({"client_name", "limit", "offset"}),
     "tickets/read.php": frozenset({"ticket_id", "client_id", "limit", "offset"}),
     "ticket_replies/read.php": frozenset({"ticket_id", "client_id", "type", "limit", "offset"}),
 }
 POST_FIELDS = {
+    # No rate, net terms, tax, currency, or notes: rate/terms also create a billing contract.
+    "clients/create.php": frozenset({"client_name", "client_type", "client_website", "client_referral", "client_abbreviation", "client_lead"}),
     "tickets/create.php": frozenset({"client_id", "ticket_subject", "ticket_details", "ticket_priority"}),
     "tickets/update.php": frozenset({"client_id", "ticket_id", "ticket_subject", "ticket_details", "ticket_priority"}),
     "ticket_replies/create.php": frozenset({"client_id", "ticket_id", "ticket_reply", "ticket_reply_type", "ticket_status"}),
@@ -132,6 +137,8 @@ class ITFlowAPI:
                 raise VaultFlowError("Only internal ticket notes may be read")
             if endpoint == "ticket_replies/read.php" and "ticket_id" not in params:
                 raise VaultFlowError("Internal note read requires a ticket ID")
+            if endpoint == "clients/read.php" and (not params or not ({"client_name", "limit"} & set(params))):
+                raise VaultFlowError("Client read requires a name or a page size")
         elif method == "POST":
             allowed = POST_FIELDS.get(endpoint)
             if allowed is None or params is not None or not isinstance(payload, dict) or set(payload) - allowed:
@@ -168,6 +175,13 @@ class ITFlowAPI:
         except urllib.error.HTTPError as exc:
             if 300 <= exc.code < 400:
                 raise VaultFlowError("ITFlow redirected the API request; check base_url") from exc
+            if exc.code == 403 and endpoint == "clients/read.php":
+                raise VaultFlowError("ITFlow denied the client lookup (HTTP 403): give the API key's role Clients = Read, or use --client-id") from exc
+            if exc.code == 403 and endpoint == "clients/create.php":
+                raise VaultFlowError(
+                    "ITFlow denied client creation (HTTP 403): the key's role needs Clients = Modify, and the agent must not "
+                    "have an 'Only' client-access list (ITFlow blocks creates for restricted agents). No client was created."
+                ) from exc
             if exc.code == 401:
                 raise VaultFlowError("ITFlow returned HTTP 401: check that config.toml has the API key (not the credential-decryption password) and that the key is active") from exc
             detail = ""
@@ -266,6 +280,22 @@ def safe_ticket(row: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def safe_client(row: dict[str, Any]) -> dict[str, Any] | None:
+    """Keep only a client's ID, name, and archived flag; drop tax, notes, and the rest."""
+    try:
+        client_id = positive_id(row.get("client_id"), "client_id")
+    except VaultFlowError:
+        return None
+    name = row.get("client_name")
+    if not isinstance(name, str) or not name.strip():
+        return None
+    return {"client_id": client_id, "client_name": name.strip(), "archived": bool(row.get("client_archived_at"))}
+
+
+def _words(value: str) -> list[str]:
+    return re.findall(r"[0-9a-z]+", value.casefold())
+
+
 def safe_note(row: dict[str, Any]) -> dict[str, Any]:
     keys = ("ticket_reply_id", "ticket_reply", "ticket_reply_type", "ticket_reply_created_at", "ticket_reply_by_name")
     return {key: row.get(key) for key in keys if key in row}
@@ -275,6 +305,69 @@ class TicketService:
     def __init__(self, api: ITFlowAPI, clients: dict[str, int] | None = None):
         self.api = api
         self.clients = clients or {}
+        self._directory: list[dict[str, Any]] | None = None
+
+    def directory(self, max_records: int = 10_000) -> list[dict[str, Any]]:
+        """Every client the key can see, reduced to ID, name, and archived flag."""
+        if self._directory is None:
+            result: list[dict[str, Any]] = []
+            offset = 0
+            while True:
+                rows = self.api.request("GET", "clients/read.php", params={"limit": 100, "offset": offset})["data"]
+                result.extend(c for c in (safe_client(row) for row in rows if isinstance(row, dict)) if c)
+                if len(rows) < 100:
+                    break
+                if len(result) >= max_records:
+                    raise VaultFlowError("Client list exceeds safe paging limit")
+                offset += 100
+            self._directory = result
+        return self._directory
+
+    def client_list(self, *, include_archived: bool = False) -> list[dict[str, Any]]:
+        clients = [c for c in self.directory() if include_archived or not c["archived"]]
+        return sorted(clients, key=lambda c: c["client_name"].casefold())
+
+    def find_clients(self, name: str) -> list[dict[str, Any]]:
+        """Exact name first, then every client whose name contains all the words given."""
+        name = required_text(name, "client name", 255)
+        clients = self.directory()
+        exact = [c for c in clients if c["client_name"].casefold() == name.casefold()]
+        if exact:
+            return exact
+        words = _words(name)
+        if not words:
+            return []
+        return [c for c in clients if all(any(w.startswith(word) for w in _words(c["client_name"])) for word in words)]
+
+    def create_client(self, name: str, *, client_type: str | None = None, website: str | None = None,
+                      referral: str | None = None, abbreviation: str | None = None, lead: bool = False,
+                      apply: bool = False, allow_duplicate: bool = False) -> dict[str, Any]:
+        name = required_text(name, "client name", 200)
+        fields: dict[str, Any] = {"client_name": name, "client_lead": 1 if lead else 0}
+        for key, value, limit in (("client_type", client_type, 200), ("client_website", website, 200),
+                                  ("client_referral", referral, 200), ("client_abbreviation", abbreviation, 6)):
+            if value is not None:
+                fields[key] = required_text(value, key.removeprefix("client_"), limit)
+        clients = self.directory()
+        exact = [c for c in clients if c["client_name"].casefold() == name.casefold()]
+        if exact and not allow_duplicate:
+            return {"blocked": "possible_duplicate", "matches": exact}
+        similar = [c for c in self.find_clients(name) if c not in exact]
+        plan = {"action": "create_client", "fields": fields, "similar_clients": similar[:10]}
+        if not apply:
+            return {"preview": plan}
+        answer = self.api.request("POST", "clients/create.php", payload=fields)
+        client_id = write_insert_id(answer, "client_id")
+        self._directory = None
+        result: dict[str, Any] = {"created": {"client_id": client_id, "client_name": name}}
+        try:
+            visible = any(c["client_id"] == client_id for c in self.directory())
+        except VaultFlowError:
+            visible = False
+        if not visible:
+            result["warning"] = ("Client created but not visible to this API key. Add it to the service account's "
+                                 "client access in ITFlow before creating tickets for it.")
+        return result
 
     def client(self, *, client_id: int | None = None, client_name: str | None = None) -> dict[str, Any]:
         if (client_id is None) == (client_name is None):
@@ -284,12 +377,27 @@ class TicketService:
             if client_id == 0:
                 return {"client_id": 0, "client_name": "Internal"}
             name = next((name for name, known_id in self.clients.items() if known_id == client_id), None)
+            if name is None:
+                try:
+                    name = next((c["client_name"] for c in self.directory() if c["client_id"] == client_id), None)
+                except VaultFlowError:
+                    name = None  # The name is a label only; an ID still works without client read access.
             return {"client_id": client_id, "client_name": name}
         name = required_text(client_name or "", "client name", 255)
-        matches = [(known_name, known_id) for known_name, known_id in self.clients.items() if known_name.casefold() == name.casefold()]
-        if len(matches) != 1:
-            raise VaultFlowError("Client name is not in local config.toml [clients]; use --client-id or add a mapping")
-        return {"client_id": matches[0][1], "client_name": matches[0][0]}
+        aliases = [(known_name, known_id) for known_name, known_id in self.clients.items() if known_name.casefold() == name.casefold()]
+        if len(aliases) == 1:
+            return {"client_id": aliases[0][1], "client_name": aliases[0][0]}
+        matches = self.find_clients(name)
+        active = [c for c in matches if not c["archived"]]
+        if len(active) == 1:
+            return {"client_id": active[0]["client_id"], "client_name": active[0]["client_name"]}
+        if len(active) > 1:
+            options = "; ".join(f'{c["client_name"]} ({c["client_id"]})' for c in active[:10])
+            raise VaultFlowError(f"Client name matches more than one client: {options}. Use a fuller name or --client-id")
+        if matches:
+            options = "; ".join(f'{c["client_name"]} ({c["client_id"]})' for c in matches[:10])
+            raise VaultFlowError(f"Client name matches only archived clients: {options}. Use --client-id if intended")
+        raise VaultFlowError("No client visible to this API key matches that name; check ITFlow client access or use --client-id")
 
     def ticket(self, ticket_id: int) -> dict[str, Any]:
         ticket_id = positive_id(ticket_id, "ticket_id")

@@ -142,6 +142,11 @@ class WireTestCase(unittest.TestCase):
     def methods(self):
         return [request.get_method() for request in self.opener.requests]
 
+    def http_error(self, status, body=b'{"success":"False","message":"Server rejected the request"}'):
+        error = urllib.error.HTTPError(self.config.base_url, status, "", {}, WireResponse(body))
+        self.addCleanup(error.close)
+        return error
+
 
 class HardeningTests(WireTestCase):
     def test_update_preview_shows_current_subject_priority_and_missing_field(self):
@@ -189,11 +194,6 @@ class HardeningTests(WireTestCase):
                 self.assertEqual(json.loads(self.opener.requests[-1].data), {
                     "ticket_id": 1042, "client_id": "7", "api_key": self.config.api_key, **fields,
                 })
-
-    def http_error(self, status, body=b'{"success":"False","message":"Server rejected the request"}'):
-        error = urllib.error.HTTPError(self.config.base_url, status, "", {}, WireResponse(body))
-        self.addCleanup(error.close)
-        return error
 
     def test_uncertain_writes_warn_after_exactly_one_post(self):
         self.rows = []
@@ -526,3 +526,152 @@ class VaultFlowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def client_row(client_id, name, archived=None):
+    return {
+        "client_id": str(client_id), "client_name": name, "client_archived_at": archived,
+        "client_tax_id_number": "12-3456789", "client_notes": "gate code 1234", "tags": [],
+    }
+
+
+class ClientLookupTests(WireTestCase):
+    def setUp(self):
+        super().setUp()
+        self.client_rows = [
+            client_row(45, "Northwind Lending"),
+            client_row(31, "Example Dental Group"),
+            client_row(32, "Example Dental Lab"),
+            client_row(40, "Old Bakery", archived="2025-01-01 00:00:00"),
+        ]
+        self.client_failure = None
+        base = self.response_for
+
+        def respond(request):
+            parsed = urlsplit(request.full_url)
+            if not parsed.path.endswith("/clients/read.php"):
+                return base(request)
+            if self.client_failure is not None:
+                raise self.client_failure
+            query = parse_qs(parsed.query)
+            self.assertNotIn("client_id", query)
+            offset, limit = int(query["offset"][0]), int(query["limit"][0])
+            rows = self.client_rows[offset:offset + limit]
+            return wire_answer(rows) if rows else EMPTY_WIRE_ANSWER
+
+        self.opener.response = respond
+
+    def test_find_by_partial_name_returns_id_and_name_only(self):
+        result = self.success(["clients", "find", "northwind"])
+        self.assertEqual(result, {"client": {"client_id": 45, "client_name": "Northwind Lending"}})
+        self.assertEqual(self.methods(), ["GET"])
+
+    def test_ticket_commands_accept_itflow_name(self):
+        result = self.success(["tickets", "list", "--client", "Northwind Lending"])
+        self.assertEqual(result["client"], {"client_id": 45, "client_name": "Northwind Lending"})
+        ticket_query = parse_qs(urlsplit(self.opener.requests[-1].full_url).query)
+        self.assertEqual(ticket_query["client_id"], ["45"])
+
+    def test_local_alias_wins_without_api_call(self):
+        self.assertEqual(self.service.client(client_name="example dental"), {"client_id": 7, "client_name": "Example Dental"})
+        self.assertEqual(self.opener.requests, [])
+
+    def test_ambiguous_name_lists_candidates_and_never_guesses(self):
+        message = self.error(["clients", "find", "Example Dent"])
+        self.assertIn("Example Dental Group (31)", message)
+        self.assertIn("Example Dental Lab (32)", message)
+
+    def test_exact_name_beats_partial_matches(self):
+        self.client_rows.append(client_row(33, "Example Dental Group West"))
+        self.assertEqual(self.service.client(client_name="example dental group")["client_id"], 31)
+
+    def test_archived_and_missing_clients_are_errors(self):
+        self.assertIn("archived", self.error(["clients", "find", "bakery"]))
+        self.assertIn("No client", self.error(["clients", "find", "nobody here"]))
+
+    def test_list_drops_tax_and_notes_and_hides_archived(self):
+        clients = self.success(["clients", "list"])["clients"]
+        self.assertEqual([c["client_id"] for c in clients], [31, 32, 45])
+        self.assertEqual(set(clients[0]), {"client_id", "client_name", "archived"})
+        self.assertNotIn("12-3456789", json.dumps(clients))
+        self.assertEqual(len(self.success(["clients", "list", "--archived"])["clients"]), 4)
+
+    def test_directory_pages_past_100(self):
+        self.client_rows = [client_row(i, f"Client {i}") for i in range(1, 151)]
+        self.assertEqual(self.service.client(client_name="Client 150")["client_id"], 150)
+        self.assertEqual(len(self.opener.requests), 2)
+
+    def test_id_lookup_adds_name_and_survives_denied_client_read(self):
+        self.assertEqual(self.service.client(client_id=45)["client_name"], "Northwind Lending")
+        self.service._directory = None
+        self.client_failure = self.http_error(403, b"{}")
+        self.assertEqual(self.service.client(client_id=45), {"client_id": 45, "client_name": None})
+
+    def test_denied_name_lookup_explains_role_fix(self):
+        self.client_failure = self.http_error(403, b"{}")
+        self.assertIn("Clients = Read", self.error(["clients", "find", "north"]))
+
+    def test_client_read_allowlist(self):
+        with self.assertRaises(VaultFlowError):
+            self.api.request("GET", "clients/read.php", params={"client_id": 45})
+        with self.assertRaises(VaultFlowError):
+            self.api.request("GET", "clients/read.php", params={})
+        for field in ("client_rate", "client_net_terms", "client_tax_id_number", "client_notes", "client_currency_code", "client_id"):
+            with self.subTest(field=field), self.assertRaises(VaultFlowError):
+                self.api.request("POST", "clients/create.php", payload={"client_name": "X", field: "1"})
+        for endpoint in ("clients/update.php", "clients/archive.php", "clients/delete.php"):
+            with self.subTest(endpoint=endpoint), self.assertRaises(VaultFlowError):
+                self.api.request("POST", endpoint, payload={"client_name": "X"})
+        self.assertEqual(self.opener.requests, [])
+
+    def created_payloads(self):
+        return [json.loads(r.data) for r in self.opener.requests
+                if r.get_method() == "POST" and r.full_url.endswith("/clients/create.php")]
+
+    def test_create_previews_without_writing_and_flags_similar_names(self):
+        result = self.success(["clients", "create", "--name", "Northwind Credit", "--type", "Mortgage", "--lead"])
+        self.assertEqual(result["preview"]["fields"], {"client_name": "Northwind Credit", "client_lead": 1, "client_type": "Mortgage"})
+        self.assertEqual(result["preview"]["similar_clients"], [])
+        self.assertEqual(self.methods(), ["GET"])
+        similar = self.success(["clients", "create", "--name", "Example Dental"])["preview"]["similar_clients"]
+        self.assertEqual([c["client_id"] for c in similar], [31, 32])
+
+    def test_create_blocks_exact_name_including_archived(self):
+        for name in ("northwind lending", "OLD BAKERY"):
+            code, stdout, _ = self.cli(["clients", "create", "--name", name, "--apply"])
+            self.assertEqual(code, 3)
+            self.assertEqual(json.loads(stdout)["blocked"], "possible_duplicate")
+        self.assertEqual(self.created_payloads(), [])
+
+    def test_create_applies_allowed_fields_and_confirms_visibility(self):
+        self.post_response = wire_answer([{"insert_id": 50}])
+        original = self.opener.response
+
+        def respond(request):
+            if request.get_method() == "POST":
+                self.client_rows.append(client_row(50, "New Co"))
+            return original(request)
+
+        self.opener.response = respond
+        result = self.success(["clients", "create", "--name", "New Co", "--website", "https://new.example", "--referral", "Ryan", "--abbreviation", "NEWCO", "--apply"])
+        self.assertEqual(result, {"created": {"client_id": 50, "client_name": "New Co"}})
+        payload = self.created_payloads()[0]
+        payload.pop("api_key")
+        self.assertEqual(payload, {"client_name": "New Co", "client_lead": 0, "client_website": "https://new.example",
+                                   "client_referral": "Ryan", "client_abbreviation": "NEWCO"})
+
+    def test_create_warns_when_new_client_is_not_visible(self):
+        self.post_response = wire_answer([{"insert_id": 51}])
+        result = self.success(["clients", "create", "--name", "Hidden Co", "--apply"])
+        self.assertEqual(result["created"]["client_id"], 51)
+        self.assertIn("client access", result["warning"])
+
+    def test_create_denied_explains_access_list(self):
+        self.post_response = self.http_error(403, b"{}")
+        message = self.error(["clients", "create", "--name", "Blocked Co", "--apply"])
+        self.assertIn("Only", message)
+        self.assertNotIn(WRITE_WARNING, message)
+
+    def test_create_rejects_long_abbreviation_and_blank_name(self):
+        self.assertIn("abbreviation", self.error(["clients", "create", "--name", "X Co", "--abbreviation", "TOOLONG"]))
+        self.assertIn("client name", self.error(["clients", "create", "--name", "  "]))

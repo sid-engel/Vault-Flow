@@ -15,7 +15,7 @@ DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config.toml"
 
 def _client_selector(parser: argparse.ArgumentParser) -> None:
     group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--client", help="Client alias in local config.toml [clients]")
+    group.add_argument("--client", help="Client name: local alias, exact ITFlow name, or words in it")
     group.add_argument("--client-id", type=int, help="ITFlow client ID; 0 means an internal ticket")
 
 
@@ -38,10 +38,21 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Local TOML config file")
     sub = root.add_subparsers(dest="area", required=True)
 
-    clients = sub.add_parser("clients", help="Local client alias lookup (no ITFlow API call)")
+    clients = sub.add_parser("clients", help="Find client IDs by name (ID and name only)")
     client_sub = clients.add_subparsers(dest="command", required=True)
-    find = client_sub.add_parser("find", help="Find a client alias in local config")
+    find = client_sub.add_parser("find", help="Resolve a client name to one ITFlow client ID")
     find.add_argument("name")
+    client_list = client_sub.add_parser("list", help="List clients visible to this API key")
+    client_list.add_argument("--archived", action="store_true", help="Include archived clients")
+    client_create = client_sub.add_parser("create", help="Create a client (name and basic profile only), after a duplicate check")
+    client_create.add_argument("--name", required=True)
+    client_create.add_argument("--type", dest="client_type", help="Industry, e.g. Mortgage")
+    client_create.add_argument("--website")
+    client_create.add_argument("--referral", help="Who referred them")
+    client_create.add_argument("--abbreviation", help="Up to 6 characters")
+    client_create.add_argument("--lead", action="store_true", help="Mark as a lead (prospect) instead of a client")
+    client_create.add_argument("--allow-duplicate", action="store_true", help="Allow an exact-name match")
+    client_create.add_argument("--apply", action="store_true", help="Perform the write; otherwise preview")
 
     tickets = sub.add_parser("tickets", help="Read and manage tickets")
     ticket_sub = tickets.add_subparsers(dest="command", required=True)
@@ -103,6 +114,13 @@ def _file_or_text(args, name: str) -> str | None:
 
 def execute(args, service: TicketService):
     if args.area == "clients":
+        if args.command == "list":
+            return {"clients": service.client_list(include_archived=args.archived)}
+        if args.command == "create":
+            return service.create_client(
+                args.name, client_type=args.client_type, website=args.website, referral=args.referral,
+                abbreviation=args.abbreviation, lead=args.lead, apply=args.apply, allow_duplicate=args.allow_duplicate,
+            )
         return {"client": service.client(client_name=args.name)}
     if args.area == "tickets":
         if args.command == "list":

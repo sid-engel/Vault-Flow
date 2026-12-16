@@ -5,7 +5,7 @@
 base_url = "https://itflow.example.com"
 api_key = "YOUR_ITFLOW_API_KEY"
 
-# Optional local aliases. Find IDs in ITFlow's client page and add only clients
-# this tool should work with. No client API lookup is performed.
+# Optional local aliases, checked before ITFlow's client list. Useful for
+# shorthands, or if the key's role has Clients = None.
 [clients]
 # "Example Co" = 123
