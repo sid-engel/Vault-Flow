@@ -149,6 +149,14 @@ class WireTestCase(unittest.TestCase):
 
 
 class HardeningTests(WireTestCase):
+    def test_large_text_file_is_rejected_before_api_calls(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "large.txt"
+            path.write_text("x" * 100_000, encoding="utf-8")
+            error = self.error(["notes", "add", "1042", "--text-file", str(path), "--apply"])
+        self.assertIn("exceeds 20000 characters", error)
+        self.assertEqual(self.opener.requests, [])
+
     def test_update_preview_shows_current_subject_priority_and_missing_field(self):
         for priority in ("Medium", None):
             with self.subTest(priority=priority):

@@ -104,7 +104,8 @@ def _file_or_text(args, name: str) -> str | None:
         if file_name == "-":
             value = sys.stdin.read(20_001)
         else:
-            value = Path(file_name).read_text(encoding="utf-8")
+            with Path(file_name).open(encoding="utf-8") as source:
+                value = source.read(20_001)
     except (OSError, UnicodeError) as exc:
         raise VaultFlowError(f"Could not read {name} file: {exc}") from exc
     if len(value) > 20_000:
