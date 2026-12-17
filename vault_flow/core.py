@@ -95,7 +95,8 @@ POST_FIELDS = {
     "clients/create.php": frozenset({"client_name", "client_type", "client_website", "client_referral", "client_abbreviation", "client_lead"}),
     "tickets/create.php": frozenset({"client_id", "ticket_subject", "ticket_details", "ticket_priority"}),
     "tickets/update.php": frozenset({"client_id", "ticket_id", "ticket_subject", "ticket_details", "ticket_priority"}),
-    "ticket_replies/create.php": frozenset({"client_id", "ticket_id", "ticket_reply", "ticket_reply_type", "ticket_status"}),
+    # Time worked on an internal note is allowed; billable flags and invoicing are not.
+    "ticket_replies/create.php": frozenset({"client_id", "ticket_id", "ticket_reply", "ticket_reply_type", "ticket_status", "ticket_reply_time_worked"}),
 }
 COUNT_ONLY_WRITES = frozenset({"tickets/update.php"})
 
@@ -103,6 +104,19 @@ COUNT_ONLY_WRITES = frozenset({"tickets/update.php"})
 STATUS_RESOLVED = "4"
 STATUS_CLOSED = "5"
 BRIEF_TEXT_LIMIT = 500
+MAX_NOTE_MINUTES = 24 * 60
+WIRE_TIME = re.compile(r"\d{2}:[0-5]\d:00")
+
+
+def time_worked(value: str) -> str:
+    """Turn H:MM (or H:MM:00) into ITFlow's HH:MM:SS; ITFlow silently zeroes a bad value."""
+    match = re.fullmatch(r"(\d{1,2}):([0-5]\d)(?::00)?", value.strip()) if isinstance(value, str) else None
+    if not match:
+        raise VaultFlowError("time must be H:MM, e.g. 0:45 or 1:30")
+    minutes = int(match[1]) * 60 + int(match[2])
+    if not 0 < minutes <= MAX_NOTE_MINUTES:
+        raise VaultFlowError("time must be more than 0:00 and at most 24:00 per note")
+    return f"{minutes // 60:02d}:{minutes % 60:02d}:00"
 
 
 def positive_count(value: Any) -> bool:
@@ -147,6 +161,9 @@ class ITFlowAPI:
                 payload.get("ticket_reply_type") != "Internal" or payload.get("ticket_status", 2) not in (2, 3, 4)
             ):
                 raise VaultFlowError("Only internal notes and supported ticket statuses are allowed")
+            worked = payload.get("ticket_reply_time_worked")
+            if worked is not None and (not isinstance(worked, str) or not WIRE_TIME.fullmatch(worked) or worked == "00:00:00"):
+                raise VaultFlowError("Time worked must be HH:MM:00 and more than zero")
         else:
             raise VaultFlowError("Unsupported HTTP method")
         url = self.config.base_url + "/api/v1/" + endpoint
@@ -297,7 +314,7 @@ def _words(value: str) -> list[str]:
 
 
 def safe_note(row: dict[str, Any]) -> dict[str, Any]:
-    keys = ("ticket_reply_id", "ticket_reply", "ticket_reply_type", "ticket_reply_created_at", "ticket_reply_by_name")
+    keys = ("ticket_reply_id", "ticket_reply", "ticket_reply_type", "ticket_reply_time_worked", "ticket_reply_created_at", "ticket_reply_by_name")
     return {key: row.get(key) for key in keys if key in row}
 
 
@@ -485,7 +502,7 @@ class TicketService:
         self.api.request("POST", "tickets/update.php", payload={"ticket_id": ticket_id, "client_id": ticket["ticket_client_id"], **changes})
         return {"updated": {"ticket_id": ticket_id, "reference": ticket["reference"]}}
 
-    def add_note(self, ticket_id: int, text: str, *, apply: bool = False, status: str | None = None) -> dict[str, Any]:
+    def add_note(self, ticket_id: int, text: str, *, apply: bool = False, status: str | None = None, time: str | None = None) -> dict[str, Any]:
         ticket = self.ticket(ticket_id)
         if str(ticket.get("ticket_status")) == "5":
             raise VaultFlowError("Closed tickets cannot take notes")
@@ -493,12 +510,20 @@ class TicketService:
         statuses = {"open": 2, "on-hold": 3, "resolved": 4}
         if status is not None and status not in statuses:
             raise VaultFlowError("status must be open, on-hold, or resolved")
+        worked = time_worked(time) if time is not None else None
         plan = {"action": "add_internal_note", "ticket_id": ticket_id, "client_id": ticket["ticket_client_id"], "note": text, "status": status}
+        if worked is not None:
+            plan["time_worked"] = worked
         if not apply:
             plan["target"] = {"reference": ticket["reference"], "subject": ticket.get("ticket_subject")}
             return {"preview": plan}
         payload = {"ticket_id": ticket_id, "client_id": ticket["ticket_client_id"], "ticket_reply": render_text(text), "ticket_reply_type": "Internal"}
         if status is not None:
             payload["ticket_status"] = statuses[status]
+        if worked is not None:
+            payload["ticket_reply_time_worked"] = worked
         answer = self.api.request("POST", "ticket_replies/create.php", payload=payload)
-        return {"added": {"ticket_id": ticket_id, "note_id": write_insert_id(answer, "note_id"), "status": status}}
+        added = {"ticket_id": ticket_id, "note_id": write_insert_id(answer, "note_id"), "status": status}
+        if worked is not None:
+            added["time_worked"] = worked
+        return {"added": added}

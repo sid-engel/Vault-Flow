@@ -90,6 +90,7 @@ def parser() -> argparse.ArgumentParser:
     add.add_argument("ticket_id", type=int)
     _text_selector(add, "text")
     add.add_argument("--status", choices=["open", "on-hold", "resolved"], help="Status to set with this note")
+    add.add_argument("--time", metavar="H:MM", help="Time worked to record on this note, e.g. 0:45 or 1:30")
     add.add_argument("--apply", action="store_true")
 
     return root
@@ -149,7 +150,7 @@ def execute(args, service: TicketService):
             notes = service.notes(args.ticket_id)
             return {"notes": _briefed(notes, "ticket_reply") if args.brief else notes}
         if args.command == "add":
-            return service.add_note(args.ticket_id, _file_or_text(args, "text"), apply=args.apply, status=args.status)
+            return service.add_note(args.ticket_id, _file_or_text(args, "text"), apply=args.apply, status=args.status, time=args.time)
     raise VaultFlowError("Unknown command")
 
 

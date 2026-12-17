@@ -179,6 +179,13 @@ class HardeningTests(WireTestCase):
         self.assertEqual(preview["changes"], {"ticket_details": "<p>&lt;check&gt;<br>Done</p>"})
         self.assertEqual(self.methods(), ["GET"])
 
+    def test_note_time_flag_reaches_preview_and_wire(self):
+        self.assertEqual(self.success([*NOTE, "--time", "2:15"])["preview"]["time_worked"], "02:15:00")
+        self.assertEqual(self.methods(), ["GET"])
+        self.opener.requests.clear()
+        self.assertEqual(self.success([*NOTE, "--time", "2:15", "--apply"])["added"]["time_worked"], "02:15:00")
+        self.assertEqual(json.loads(self.opener.requests[-1].data)["ticket_reply_time_worked"], "02:15:00")
+
     def test_note_preview_preserves_existing_keys_and_shows_target(self):
         self.assertEqual(self.success(NOTE), {"preview": {
             "action": "add_internal_note", "ticket_id": 1042, "client_id": "7",
@@ -417,6 +424,13 @@ class VaultFlowTests(unittest.TestCase):
             api.request("POST", "tickets/create.php", payload={"client_id": 7, "ticket_billable": 1})
         with self.assertRaises(VaultFlowError):
             api.request("POST", "ticket_replies/create.php", payload={"ticket_reply_time_worked": "01:00:00"})
+        for worked in ("1:00", "01:00:30", "00:00:00", 60):
+            with self.assertRaises(VaultFlowError):
+                api.request("POST", "ticket_replies/create.php", payload={
+                    "ticket_id": 11, "ticket_reply": "Hi", "ticket_reply_type": "Internal", "ticket_reply_time_worked": worked})
+        with self.assertRaises(VaultFlowError):
+            api.request("POST", "ticket_replies/create.php", payload={
+                "ticket_id": 11, "ticket_reply": "Hi", "ticket_reply_type": "Internal", "ticket_reply_billable": 1})
         with self.assertRaises(VaultFlowError):
             api.request("POST", "ticket_replies/create.php", payload={"ticket_id": 11, "ticket_reply": "Hi", "ticket_reply_type": "Public"})
         with self.assertRaises(VaultFlowError):
@@ -480,7 +494,26 @@ class VaultFlowTests(unittest.TestCase):
         self.assertEqual(result["added"]["note_id"], 88)
         notes = self.service.notes(11)
         self.assertEqual(notes[0]["ticket_reply_id"], "4")
-        self.assertNotIn("ticket_reply_time_worked", notes[0])
+        self.assertEqual(notes[0]["ticket_reply_time_worked"], "01:00:00")
+
+    def test_internal_note_records_time_worked(self):
+        preview = self.service.add_note(11, "Checked", time="1:30")
+        self.assertEqual(preview["preview"]["time_worked"], "01:30:00")
+        self.assertFalse(any(call[0] == "POST" for call in self.api.calls))
+        result = self.service.add_note(11, "Checked", time="0:45", apply=True)
+        sent = self.api.calls[-1][3]
+        self.assertEqual(sent["ticket_reply_time_worked"], "00:45:00")
+        self.assertEqual(sent["ticket_reply_type"], "Internal")
+        self.assertNotIn("ticket_billable", sent)
+        self.assertEqual(result["added"]["time_worked"], "00:45:00")
+
+    def test_bad_time_worked_is_rejected_before_any_write(self):
+        for value in ("90", "1.5", "1:60", "0:00", "24:01", "100:00", "1:30:15", "-1:00", ""):
+            with self.subTest(value=value):
+                with self.assertRaises(VaultFlowError):
+                    self.service.add_note(11, "Checked", time=value, apply=True)
+        self.assertFalse(any(call[0] == "POST" for call in self.api.calls))
+        self.assertEqual(self.service.add_note(11, "Checked", time="24:00")["preview"]["time_worked"], "24:00:00")
 
     def test_brief_notes_list(self):
         output = io.StringIO()
