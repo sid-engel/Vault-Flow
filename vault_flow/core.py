@@ -15,7 +15,9 @@ import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Iterator
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -367,20 +369,31 @@ class TicketService:
         self._directory: list[dict[str, Any]] | None = None
         self._contacts: dict[int, list[dict[str, Any]]] = {}
 
+    def _paged_rows(self, endpoint: str, params: dict[str, Any], *, label: str,
+                    limit: int | None = None, max_records: int = 10_000) -> Iterator[dict[str, Any]]:
+        offset = 0
+        while limit is None or offset < limit:
+            # At the cap, probe for one more row to distinguish exactly full from incomplete.
+            requested = min(100, max_records - offset + 1)
+            if limit is not None:
+                requested = min(requested, limit - offset)
+            rows = self.api.request(
+                "GET", endpoint, params={**params, "limit": requested, "offset": offset},
+            )["data"]
+            for index, row in enumerate(rows, start=offset):
+                if index >= max_records:
+                    raise VaultFlowError(f"{label} exceeds safe paging limit")
+                yield row
+            if len(rows) < requested:
+                return
+            offset += len(rows)
+
     def directory(self, max_records: int = 10_000) -> list[dict[str, Any]]:
         """Every client the key can see, reduced to ID, name, and archived flag."""
         if self._directory is None:
-            result: list[dict[str, Any]] = []
-            offset = 0
-            while True:
-                rows = self.api.request("GET", "clients/read.php", params={"limit": 100, "offset": offset})["data"]
-                result.extend(c for c in (safe_client(row) for row in rows if isinstance(row, dict)) if c)
-                if len(rows) < 100:
-                    break
-                if len(result) >= max_records:
-                    raise VaultFlowError("Client list exceeds safe paging limit")
-                offset += 100
-            self._directory = result
+            rows = self._paged_rows("clients/read.php", {}, label="Client list", max_records=max_records)
+            clients = (safe_client(row) for row in rows if isinstance(row, dict))
+            self._directory = [client for client in clients if client is not None]
         return self._directory
 
     def client_list(self, *, include_archived: bool = False) -> list[dict[str, Any]]:
@@ -463,18 +476,14 @@ class TicketService:
         """One client's contacts (archived included), reduced by safe_contact()."""
         client_id = positive_id(client_id, "client_id")
         if client_id not in self._contacts:
-            result: list[dict[str, Any]] = []
-            offset = 0
-            while True:
-                rows = self.api.request("GET", "contacts/read.php", params={"client_id": client_id, "limit": 100, "offset": offset})["data"]
-                found = (safe_contact(row) for row in rows if isinstance(row, dict))
-                result.extend(c for c in found if c and c["client_id"] == client_id)
-                if len(rows) < 100:
-                    break
-                if len(result) >= max_records:
-                    raise VaultFlowError("Contact list exceeds safe paging limit")
-                offset += 100
-            self._contacts[client_id] = sorted(result, key=lambda c: c["contact_name"].casefold())
+            rows = self._paged_rows(
+                "contacts/read.php", {"client_id": client_id}, label="Contact list", max_records=max_records,
+            )
+            contacts = (safe_contact(row) for row in rows if isinstance(row, dict))
+            self._contacts[client_id] = sorted(
+                (contact for contact in contacts if contact and contact["client_id"] == client_id),
+                key=lambda contact: contact["contact_name"].casefold(),
+            )
         return self._contacts[client_id]
 
     def contact_list(self, client_id: int, *, include_archived: bool = False) -> list[dict[str, Any]]:
@@ -565,46 +574,33 @@ class TicketService:
             raise VaultFlowError("Ticket was not found or is not visible to this API key")
         return safe_ticket(rows[0])
 
-    def tickets(self, client_id: int, *, limit: int | None = None, max_records: int = 10_000) -> list[dict[str, Any]]:
+    def tickets(self, client_id: int, *, limit: int | None = None, max_records: int = 10_000,
+                open_only: bool = False) -> list[dict[str, Any]]:
         client_id = positive_id(client_id, "client_id", allow_zero=True)
-        result: list[dict[str, Any]] = []
-        offset = 0
-        page_size = 100
-        while True:
-            requested = min(page_size, limit - len(result)) if limit is not None else page_size
-            rows = self.api.request("GET", "tickets/read.php", params={"client_id": client_id, "limit": requested, "offset": offset})["data"]
-            result.extend(safe_ticket(row) for row in rows)
-            if (limit is not None and len(result) >= limit) or len(rows) < requested:
-                return result
-            if len(result) >= max_records:
-                raise VaultFlowError("Ticket list exceeds safe paging limit; narrow the client scope")
-            offset += requested
+        rows = self._paged_rows(
+            "tickets/read.php", {"client_id": client_id}, label="Ticket list",
+            limit=None if open_only else limit, max_records=max_records,
+        )
+        if open_only:
+            rows = (row for row in rows if str(row.get("ticket_status")) not in (STATUS_RESOLVED, STATUS_CLOSED))
+            rows = islice(rows, limit)
+        return [safe_ticket(row) for row in rows]
 
     def ticket_listing(self, client_id: int, *, limit: int, open_only: bool = False, newest: bool = False) -> dict[str, Any]:
-        if not (open_only or newest):
-            tickets = self.tickets(client_id, limit=limit + 1)
-            return {"tickets": tickets[:limit], "limit": limit, "has_more": len(tickets) > limit}
-        # ITFlow lists oldest first with no status filter, so scan everything and filter here.
-        tickets = self.tickets(client_id)
-        if open_only:
-            tickets = [t for t in tickets if str(t.get("ticket_status")) not in (STATUS_RESOLVED, STATUS_CLOSED)]
+        # ITFlow returns oldest first, so newest-first requires reading to the end.
+        tickets = self.tickets(client_id, limit=None if newest else limit + 1, open_only=open_only)
         if newest:
             tickets.sort(key=lambda t: int(t["ticket_id"]) if str(t.get("ticket_id", "")).isdigit() else 0, reverse=True)
-        return {"tickets": tickets[:limit], "limit": limit, "has_more": len(tickets) > limit,
-                "open_only": open_only, "newest_first": newest}
+        result = {"tickets": tickets[:limit], "limit": limit, "has_more": len(tickets) > limit}
+        if open_only or newest:
+            result.update(open_only=open_only, newest_first=newest)
+        return result
 
     def notes(self, ticket_id: int) -> list[dict[str, Any]]:
         ticket = self.ticket(ticket_id)
-        result: list[dict[str, Any]] = []
-        offset = 0
-        while True:
-            rows = self.api.request("GET", "ticket_replies/read.php", params={"ticket_id": ticket_id, "type": "Internal", "client_id": ticket["ticket_client_id"], "limit": 100, "offset": offset})["data"]
-            result.extend(safe_note(row) for row in rows if row.get("ticket_reply_type") == "Internal")
-            if len(rows) < 100:
-                return result
-            if len(result) >= 10_000:
-                raise VaultFlowError("Note list exceeds safe paging limit")
-            offset += 100
+        params = {"ticket_id": ticket_id, "type": "Internal", "client_id": ticket["ticket_client_id"]}
+        rows = self._paged_rows("ticket_replies/read.php", params, label="Note list")
+        return [safe_note(row) for row in rows if row.get("ticket_reply_type") == "Internal"]
 
     def create_ticket(self, client_id: int, subject: str, details: str, priority: str = "Medium", *, apply: bool = False,
                       allow_duplicate: bool = False, people: list[str] | None = None) -> dict[str, Any]:
@@ -613,9 +609,14 @@ class TicketService:
         details = required_text(details, "details")
         if priority not in {"Low", "Medium", "High", "Urgent"}:
             raise VaultFlowError("priority must be Low, Medium, High, or Urgent")
-        matches = [t for t in self.tickets(client_id) if t.get("ticket_subject", "").strip().casefold() == subject.casefold() and str(t.get("ticket_status")) != "5"]
-        if matches and not allow_duplicate:
-            return {"blocked": "possible_duplicate", "matches": matches}
+        if not allow_duplicate:
+            matches = [
+                ticket for ticket in self.tickets(client_id)
+                if ticket.get("ticket_subject", "").strip().casefold() == subject.casefold()
+                and str(ticket.get("ticket_status")) != STATUS_CLOSED
+            ]
+            if matches:
+                return {"blocked": "possible_duplicate", "matches": matches}
         linked = self.people(client_id, people) if people else []
         plan = {"action": "create_ticket", "client_id": client_id, "subject": subject, "details": details, "priority": priority}
         if linked:
@@ -651,7 +652,13 @@ class TicketService:
             client_id = positive_id(ticket["ticket_client_id"], "client_id", allow_zero=True)
             current = set(ticket["ticket_people"])
             added = {c["contact_id"] for c in self.people(client_id, add_people)} if add_people else set()
-            removed = {c["contact_id"] for c in self.people(client_id, remove_people)} if remove_people else set()
+            removed = set()
+            for ref in remove_people or []:
+                query = required_text(ref, "contact", 255)
+                if query.isdecimal() and int(query) in current:
+                    removed.add(int(query))
+                else:
+                    removed.add(self.contact(client_id, query)["contact_id"])
             wanted = set() if clear_people else (current | added) - removed
             if wanted == current:
                 raise VaultFlowError("The ticket's people would not change")

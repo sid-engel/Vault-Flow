@@ -41,10 +41,10 @@ All output is JSON. Reads run immediately. **Writes only preview unless you add 
 | `clients find NAME` / `clients list [--archived]` | Resolve a client: alias, then exact name, then word-start match. Never guesses between several. |
 | `clients create --name N [--type --website --referral --abbreviation --lead]` | Create a client. No rate, terms, tax, or notes (rate/terms would create a billing contract). Exact name, archived included, blocks without `--allow-duplicate`. |
 | `contacts list\|find\|create --client X` | One client's contacts. `find` takes an ID, email, or name. `create` needs `--name` and `--email`; `--title`, `--phone`, `--mobile` optional. Same email always blocks; same name blocks without `--allow-duplicate`. |
-| `tickets list --client X [--open --newest --limit N --brief]` | List tickets. ITFlow returns oldest first with no status filter, so `--open`/`--newest` read all and filter locally. |
+| `tickets list --client X [--open --newest --limit N --brief]` | List tickets. ITFlow returns oldest first with no status filter, so `--open` filters locally until it has enough matches and `--newest` scans the full list. |
 | `tickets show ID [--brief]` | One ticket, including `ticket_people` as contact IDs. |
-| `tickets create --client X --subject S --details-file F [--priority --person C]` | Create a ticket. A non-closed ticket with the same subject blocks without `--allow-duplicate`. |
-| `tickets update ID [--subject --details-file --priority --add-person --remove-person --clear-people]` | Update a ticket. People changes merge with the current list; a no-op is an error. |
+| `tickets create --client X --subject S --details-file F [--priority --person C]` | Create a ticket. A non-closed ticket with the same subject blocks creation. `--allow-duplicate` skips the duplicate check. |
+| `tickets update ID [--subject --details-file --priority --add-person --remove-person --clear-people]` | Update a ticket. People changes merge with the current list. Use a linked contact ID to remove an archived contact. A no-op is an error. |
 | `notes list ID [--brief]` / `notes add ID --text-file F [--status open\|on-hold\|resolved] [--time H:MM]` | Internal notes only, never public replies. `--time` logs time worked (0:01 to 24:00). |
 
 ```bash

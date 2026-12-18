@@ -310,6 +310,14 @@ class HardeningTests(WireTestCase):
         self.assertEqual([row["reference"] for row in result["matches"]], ["TKT-1042"])
         self.assertEqual(self.methods(), ["GET", "GET"])
 
+    def test_duplicate_override_skips_ticket_reads_in_preview_and_apply(self):
+        self.read_failure = TimeoutError("Unexpected ticket lookup")
+        args = [*CREATE, "--allow-duplicate"]
+        self.assertIn("preview", self.success(args))
+        self.assertEqual(self.methods(), [])
+        self.assertEqual(self.success([*args, "--apply"])["created"]["ticket_id"], 12)
+        self.assertEqual(self.methods(), ["POST"])
+
     def test_empty_reads_use_itflow_no_resource_shortcut(self):
         self.rows = []
         self.assertEqual(self.api.request("GET", "tickets/read.php", params={"client_id": 7}), {"data": []})
@@ -365,6 +373,20 @@ class ITFlow2612Tests(WireTestCase):
         result = self.success([*LIST, "--open"])
         self.assertEqual([t["ticket_id"] for t in result["tickets"]], ["151"])
         self.assertEqual(self.methods(), ["GET", "GET"])
+
+    def test_open_listing_stops_after_one_extra_open_ticket(self):
+        self.rows = [ticket(i, "Closed", "5") for i in range(1, 101)]
+        self.rows.extend(ticket(i, "Open") for i in range(101, 301))
+        result = self.success([*LIST, "--open", "--limit", "50"])
+        self.assertEqual([int(t["ticket_id"]) for t in result["tickets"]], list(range(101, 151)))
+        self.assertIs(result["has_more"], True)
+        self.assertEqual(self.methods(), ["GET", "GET"])
+
+        self.opener.requests.clear()
+        self.rows = self.rows[:150] + [ticket(i, "Resolved", "4") for i in range(151, 220)]
+        result = self.success([*LIST, "--open", "--limit", "50"])
+        self.assertIs(result["has_more"], False)
+        self.assertEqual(self.methods(), ["GET", "GET", "GET"])
 
     def test_default_listing_unchanged(self):
         self.rows = [ticket(1, "a", "5"), ticket(2, "b", "2")]
@@ -767,6 +789,18 @@ class ContactAndPeopleTests(WireTestCase):
         archived = self.success(["contacts", "list", "--client-id", "7", "--archived"])["contacts"]
         self.assertEqual([c["contact_id"] for c in archived], [23, 21, 22])
 
+    def test_contact_scan_budget_counts_filtered_rows_and_allows_exact_boundary(self):
+        wrong_client = contact_row(99, "Other Client", "other@else.example", client_id=8)
+        self.contact_rows = [wrong_client] * 300
+        with self.assertRaisesRegex(VaultFlowError, "Contact list exceeds safe paging limit"):
+            self.service.contacts(7, max_records=100)
+        self.assertEqual(self.methods(), ["GET", "GET"])
+
+        self.opener.requests.clear()
+        self.contact_rows = [wrong_client] * 100
+        self.assertEqual(self.service.contacts(7, max_records=100), [])
+        self.assertEqual(self.methods(), ["GET", "GET"])
+
     def test_find_by_email_name_and_id(self):
         for query in ("PAT@dental.example", "pat", "Pat Rivera", "21"):
             with self.subTest(query=query):
@@ -857,6 +891,20 @@ class ContactAndPeopleTests(WireTestCase):
         self.success(["tickets", "update", "1042", "--remove-person", "pat", "--apply"])
         self.success(["tickets", "update", "1042", "--clear-people", "--apply"])
         self.assertEqual([p["ticket_people"] for p in self.posted("tickets/update.php")], [[21, 22], [], []])
+
+    def test_ticket_update_can_unlink_archived_contact_by_id(self):
+        self.ticket["ticket_people"] = [21, 23]
+        args = ["tickets", "update", "1042", "--remove-person", "23"]
+        preview = self.success(args)["preview"]
+        self.assertEqual(preview["changes"], {"ticket_people": [21]})
+        self.assertEqual(preview["people_names"]["23"], "Lee Old")
+
+        self.opener.requests.clear()
+        self.post_response = b'{"success":"True","count":1}'
+        self.success([*args, "--apply"])
+        self.assertEqual(self.methods(), ["GET", "POST"])
+        self.assertEqual(self.posted("tickets/update.php")[0]["ticket_people"], [21])
+        self.assertIn("archived", self.error(["tickets", "update", "1042", "--add-person", "23"]))
 
     def test_ticket_update_people_errors(self):
         self.assertIn("would not change", self.error(["tickets", "update", "1042", "--add-person", "pat"]))
