@@ -7,6 +7,7 @@ in a JSON body when the web server does not forward X-API-Key.
 
 from __future__ import annotations
 
+import hmac
 import html
 import http.client
 import json
@@ -123,7 +124,6 @@ POST_FIELDS = {
     # Time worked on an internal note is allowed; billable flags and invoicing are not.
     "ticket_replies/create.php": frozenset({"client_id", "ticket_id", "ticket_reply", "ticket_reply_type", "ticket_status", "ticket_reply_time_worked"}),
 }
-COUNT_ONLY_WRITES = frozenset({"tickets/update.php"})
 
 # ITFlow's fixed status IDs; custom statuses use other IDs and count as open.
 STATUS_RESOLVED = "4"
@@ -143,12 +143,6 @@ def time_worked(value: str) -> str:
     if not 0 < minutes <= MAX_NOTE_MINUTES:
         raise VaultFlowError("time must be more than 0:00 and at most 24:00 per note")
     return f"{minutes // 60:02d}:{minutes % 60:02d}:00"
-
-
-def positive_count(value: Any) -> bool:
-    if type(value) is int:
-        return value > 0
-    return isinstance(value, str) and value.isdigit() and int(value) > 0
 
 
 def _is_response_id(value: Any, *, allow_zero: bool = False) -> bool:
@@ -324,14 +318,14 @@ class ITFlowAPI:
             if method == "GET" and message == EMPTY_READ_MESSAGE and answer.get("data") in (None, []):
                 return {"data": []}
             raise VaultFlowError(f"ITFlow API rejected request: {message}")
-        if not isinstance(answer.get("data"), list):
-            # ITFlow 26.12+ answers a successful update with a row count and no data list.
-            if endpoint in COUNT_ONLY_WRITES and "data" not in answer and positive_count(answer.get("count")):
+        if endpoint == "tickets/update.php":
+            # ITFlow acknowledges ticket updates with a positive row count and no data list.
+            if "data" not in answer and _is_response_id(answer.get("count")):
                 return answer
+            raise VaultFlowError(f"ITFlow acknowledged the update but returned an invalid result. {WRITE_WARNING}")
+        if not isinstance(answer.get("data"), list):
             if method == "POST":
-                raise VaultFlowError(
-                    f"ITFlow acknowledged the write but returned an invalid result. {WRITE_WARNING}"
-                )
+                raise VaultFlowError(f"ITFlow acknowledged the write but returned an invalid result. {WRITE_WARNING}")
             raise VaultFlowError("ITFlow response is missing data list")
         if method == "GET":
             _validate_read_rows(endpoint, answer, params or {})
@@ -433,12 +427,31 @@ def safe_note(row: dict[str, Any]) -> dict[str, Any]:
     return {key: row.get(key) for key in keys if key in row}
 
 
+def _check_preview_flag(apply: bool, preview_token: str | None) -> None:
+    if apply and (not isinstance(preview_token, str) or not re.fullmatch(r"[0-9a-f]{64}", preview_token)):
+        raise VaultFlowError("Run a fresh preview and pass its preview_token with --apply --preview-token TOKEN")
+    if not apply and preview_token is not None:
+        raise VaultFlowError("--preview-token requires --apply")
+
+
 class TicketService:
     def __init__(self, api: ITFlowAPI, clients: dict[str, int] | None = None):
         self.api = api
         self.clients = clients or {}
         self._directory: list[dict[str, Any]] | None = None
         self._contacts: dict[int, list[dict[str, Any]]] = {}
+
+    def _preview_token(self, endpoint: str, ticket: dict[str, Any], payload: dict[str, Any],
+                       expected: str | None) -> str:
+        config = self.api.config
+        message = json.dumps(
+            ["vault-flow-preview-v1", config.base_url, endpoint, ticket, payload],
+            sort_keys=True, separators=(",", ":"),
+        ).encode("utf-8")
+        token = hmac.digest(config.api_key.encode("utf-8"), message, "sha256").hex()
+        if expected is not None and not hmac.compare_digest(token, expected):
+            raise VaultFlowError("The ticket or requested change differs from the approved preview. Run a fresh preview.")
+        return token
 
     def _paged_rows(self, endpoint: str, params: dict[str, Any], *, label: str,
                     limit: int | None = None, max_records: int = 10_000) -> Iterator[dict[str, Any]]:
@@ -521,11 +534,6 @@ class TicketService:
             if client_id == 0:
                 return {"client_id": 0, "client_name": "Internal"}
             name = next((name for name, known_id in self.clients.items() if known_id == client_id), None)
-            if name is None:
-                try:
-                    name = next((c["client_name"] for c in self.directory() if c["client_id"] == client_id), None)
-                except VaultFlowError:
-                    name = None  # The name is a label only; an ID still works without client read access.
             return {"client_id": client_id, "client_name": name}
         name = required_text(client_name or "", "client name", 255)
         aliases = [(known_name, known_id) for known_name, known_id in self.clients.items() if known_name.casefold() == name.casefold()]
@@ -717,7 +725,8 @@ class TicketService:
 
     def update_ticket(self, ticket_id: int, *, subject: str | None = None, details: str | None = None, priority: str | None = None,
                       add_people: list[str] | None = None, remove_people: list[str] | None = None, clear_people: bool = False,
-                      apply: bool = False) -> dict[str, Any]:
+                      apply: bool = False, preview_token: str | None = None) -> dict[str, Any]:
+        _check_preview_flag(apply, preview_token)
         ticket = self.ticket(ticket_id)
         if str(ticket.get("ticket_status")) == "5":
             raise VaultFlowError("Closed tickets cannot be updated")
@@ -751,18 +760,24 @@ class TicketService:
             changes["ticket_people"] = sorted(wanted)
         if not changes:
             raise VaultFlowError("Specify at least one ticket field to update")
-        plan = {"action": "update_ticket", "ticket_id": ticket_id, "client_id": ticket["ticket_client_id"], "changes": changes}
+        endpoint = "tickets/update.php"
+        payload = {"ticket_id": ticket_id, "client_id": ticket["ticket_client_id"], **changes}
+        token = self._preview_token(endpoint, ticket, payload, preview_token)
         if not apply:
+            plan = {"action": "update_ticket", "ticket_id": ticket_id, "client_id": ticket["ticket_client_id"],
+                    "changes": changes, "preview_token": token}
             plan["target"] = {"reference": ticket["reference"], "subject": ticket.get("ticket_subject")}
             plan["current"] = {field: ticket.get(field) for field in changes}
             if "ticket_people" in changes:
                 names = {c["contact_id"]: c["contact_name"] for c in self.contacts(positive_id(ticket["ticket_client_id"], "client_id"))}
                 plan["people_names"] = {str(i): names.get(i) for i in sorted(set(changes["ticket_people"]) | set(ticket["ticket_people"]))}
             return {"preview": plan}
-        self.api.request("POST", "tickets/update.php", payload={"ticket_id": ticket_id, "client_id": ticket["ticket_client_id"], **changes})
+        self.api.request("POST", endpoint, payload=payload)
         return {"updated": {"ticket_id": ticket_id, "reference": ticket["reference"]}}
 
-    def add_note(self, ticket_id: int, text: str, *, apply: bool = False, status: str | None = None, time: str | None = None) -> dict[str, Any]:
+    def add_note(self, ticket_id: int, text: str, *, apply: bool = False, status: str | None = None,
+                 time: str | None = None, preview_token: str | None = None) -> dict[str, Any]:
+        _check_preview_flag(apply, preview_token)
         ticket = self.ticket(ticket_id)
         if str(ticket.get("ticket_status")) == "5":
             raise VaultFlowError("Closed tickets cannot take notes")
@@ -771,18 +786,22 @@ class TicketService:
         if status is not None and status not in statuses:
             raise VaultFlowError("status must be open, on-hold, or resolved")
         worked = time_worked(time) if time is not None else None
-        plan = {"action": "add_internal_note", "ticket_id": ticket_id, "client_id": ticket["ticket_client_id"], "note": text, "status": status}
-        if worked is not None:
-            plan["time_worked"] = worked
-        if not apply:
-            plan["target"] = {"reference": ticket["reference"], "subject": ticket.get("ticket_subject")}
-            return {"preview": plan}
-        payload = {"ticket_id": ticket_id, "client_id": ticket["ticket_client_id"], "ticket_reply": render_text(text), "ticket_reply_type": "Internal"}
+        endpoint = "ticket_replies/create.php"
+        payload = {"ticket_id": ticket_id, "client_id": ticket["ticket_client_id"],
+                   "ticket_reply": render_text(text), "ticket_reply_type": "Internal"}
         if status is not None:
             payload["ticket_status"] = statuses[status]
         if worked is not None:
             payload["ticket_reply_time_worked"] = worked
-        answer = self.api.request("POST", "ticket_replies/create.php", payload=payload)
+        token = self._preview_token(endpoint, ticket, payload, preview_token)
+        if not apply:
+            plan = {"action": "add_internal_note", "ticket_id": ticket_id, "client_id": ticket["ticket_client_id"],
+                    "note": text, "status": status, "preview_token": token}
+            if worked is not None:
+                plan["time_worked"] = worked
+            plan["target"] = {"reference": ticket["reference"], "subject": ticket.get("ticket_subject")}
+            return {"preview": plan}
+        answer = self.api.request("POST", endpoint, payload=payload)
         added = {"ticket_id": ticket_id, "note_id": write_insert_id(answer, "note_id"), "status": status}
         if worked is not None:
             added["time_worked"] = worked

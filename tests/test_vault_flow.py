@@ -25,6 +25,7 @@ def ticket(ticket_id, subject, status="2", client_id="7"):
 class FakeAPI:
     def __init__(self):
         self.calls = []
+        self.config = Config("https://itflow.example.com", "fake-key-123")
         self.ticket_rows = [ticket(11, "Printer offline")]
         self.post_response = None
 
@@ -94,7 +95,7 @@ class WireTestCase(unittest.TestCase):
         self.ticket = {**ticket(1042, "Printer offline"), "ticket_prefix": "TKT-"}
         self.rows = [self.ticket]
         self.read_failure = None
-        self.post_response = wire_answer([{"insert_id": 12}])
+        self.post_response = None
         self.opener = FakeOpener(self.response_for)
         self.api = ITFlowAPI(self.config, self.opener)
         self.service = TicketService(self.api, clients=self.config.clients)
@@ -107,7 +108,11 @@ class WireTestCase(unittest.TestCase):
         if request.get_method() == "POST":
             if isinstance(self.post_response, urllib.error.HTTPError):
                 raise self.post_response
-            return self.post_response
+            if self.post_response is not None:
+                return self.post_response
+            if parsed.path.endswith("/tickets/update.php"):
+                return b'{"success":"True","count":1}'
+            return wire_answer([{"insert_id": 12}])
         if self.read_failure is not None:
             if isinstance(self.read_failure, urllib.error.HTTPError):
                 raise self.read_failure
@@ -136,6 +141,12 @@ class WireTestCase(unittest.TestCase):
         code, stdout, stderr = self.cli(args)
         self.assertEqual((code, stderr), (0, ""))
         return json.loads(stdout)
+
+    def approved_args(self, args):
+        if args[:2] in (["tickets", "update"], ["notes", "add"]):
+            token = self.success(args)["preview"]["preview_token"]
+            return [*args, "--apply", "--preview-token", token]
+        return [*args, "--apply"]
 
     def error(self, args):
         code, stdout, stderr = self.cli(args)
@@ -169,12 +180,14 @@ class HardeningTests(WireTestCase):
                 if priority is None:
                     del self.ticket["ticket_priority"]
                 self.opener.requests.clear()
-                self.assertEqual(self.success(UPDATE), {"preview": {
+                preview = self.success(UPDATE)["preview"]
+                self.assertRegex(preview.pop("preview_token"), r"^[0-9a-f]{64}$")
+                self.assertEqual(preview, {
                     "action": "update_ticket", "ticket_id": 1042, "client_id": "7",
                     "target": {"reference": "TKT-1042", "subject": "Printer offline"},
                     "changes": {"ticket_subject": "Printer repaired", "ticket_priority": "High"},
                     "current": {"ticket_subject": "Printer offline", "ticket_priority": priority},
-                }})
+                })
                 self.assertEqual(self.methods(), ["GET"])
 
     def test_details_preview_shows_full_original_and_rendered_replacement(self):
@@ -186,18 +199,22 @@ class HardeningTests(WireTestCase):
         self.assertEqual(self.methods(), ["GET"])
 
     def test_note_time_flag_reaches_preview_and_wire(self):
-        self.assertEqual(self.success([*NOTE, "--time", "2:15"])["preview"]["time_worked"], "02:15:00")
+        args = [*NOTE, "--time", "2:15"]
+        preview = self.success(args)["preview"]
+        self.assertEqual(preview["time_worked"], "02:15:00")
         self.assertEqual(self.methods(), ["GET"])
         self.opener.requests.clear()
-        self.assertEqual(self.success([*NOTE, "--time", "2:15", "--apply"])["added"]["time_worked"], "02:15:00")
+        self.assertEqual(self.success([*args, "--apply", "--preview-token", preview["preview_token"]])["added"]["time_worked"], "02:15:00")
         self.assertEqual(json.loads(self.opener.requests[-1].data)["ticket_reply_time_worked"], "02:15:00")
 
     def test_note_preview_preserves_existing_keys_and_shows_target(self):
-        self.assertEqual(self.success(NOTE), {"preview": {
+        preview = self.success(NOTE)["preview"]
+        self.assertRegex(preview.pop("preview_token"), r"^[0-9a-f]{64}$")
+        self.assertEqual(preview, {
             "action": "add_internal_note", "ticket_id": 1042, "client_id": "7",
             "note": "Checked", "status": "resolved",
             "target": {"reference": "TKT-1042", "subject": "Printer offline"},
-        }})
+        })
         self.assertEqual(self.methods(), ["GET"])
 
     def test_apply_preserves_update_and_note_payloads_and_results(self):
@@ -209,12 +226,70 @@ class HardeningTests(WireTestCase):
         ]
         for args, result, fields in cases:
             with self.subTest(command=args[:2]):
+                approved = self.approved_args(args)
                 self.opener.requests.clear()
-                self.assertEqual(self.success([*args, "--apply"]), result)
+                self.assertEqual(self.success(approved), result)
                 self.assertEqual(self.methods(), ["GET", "POST"])
                 self.assertEqual(json.loads(self.opener.requests[-1].data), {
                     "ticket_id": 1042, "client_id": "7", "api_key": self.config.api_key, **fields,
                 })
+
+    def test_bound_writes_require_a_well_formed_token_before_any_requests(self):
+        for command in (UPDATE, NOTE):
+            for flags in (["--apply"], ["--apply", "--preview-token", "é" * 64],
+                          ["--preview-token", "0" * 64]):
+                with self.subTest(command=command[:2], flags=flags):
+                    self.assertIn("--preview-token", self.error([*command, *flags]))
+        self.assertEqual(self.methods(), [])
+
+    def test_preview_rejects_changed_file_status_time_and_ticket_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "note.txt"
+            path.write_text("Checked", encoding="utf-8")
+            args = ["notes", "add", "1042", "--text-file", str(path)]
+            approved = self.approved_args([*args, "--status", "on-hold", "--time", "1:30"])
+            suffix = approved[-3:]
+            for changed in ([*args, "--status", "resolved", "--time", "1:30", *suffix],
+                            [*args, "--status", "on-hold", "--time", "1:45", *suffix]):
+                self.opener.requests.clear()
+                self.assertIn("differs from the approved preview", self.error(changed))
+                self.assertEqual(self.methods(), ["GET"])
+
+            path.write_text("Different text", encoding="utf-8")
+            self.opener.requests.clear()
+            self.assertIn("differs from the approved preview", self.error(approved))
+            self.assertEqual(self.methods(), ["GET"])
+
+            path.write_text("Checked", encoding="utf-8")
+            self.ticket["ticket_status"] = "3"
+            self.opener.requests.clear()
+            self.assertIn("differs from the approved preview", self.error(approved))
+            self.assertEqual(self.methods(), ["GET"])
+
+    def test_update_preview_is_reusable_across_processes_but_bound_to_payload_and_instance(self):
+        args = self.approved_args(UPDATE)
+        self.opener.requests.clear()
+        different_update = [*UPDATE[:-1], "Urgent", *args[-3:]]
+        self.assertIn("differs from the approved preview", self.error(different_update))
+        self.assertEqual(self.methods(), ["GET"])
+
+        self.opener.requests.clear()
+        other_instance = Config("https://other-itflow.example", self.config.api_key, self.config.clients)
+        self.service = TicketService(ITFlowAPI(other_instance, self.opener), clients=other_instance.clients)
+        self.assertIn("differs from the approved preview", self.error(args))
+        self.assertEqual(self.methods(), ["GET"])
+
+        self.opener.requests.clear()
+        self.service = TicketService(ITFlowAPI(self.config, self.opener), clients=self.config.clients)
+        self.assertIn("updated", self.success(args))
+        self.assertEqual(self.methods(), ["GET", "POST"])
+
+    def test_update_preview_rejects_concurrent_change_to_reviewed_ticket_fields(self):
+        approved = self.approved_args(UPDATE)
+        self.ticket["ticket_priority"] = "Low"
+        self.opener.requests.clear()
+        self.assertIn("differs from the approved preview", self.error(approved))
+        self.assertEqual(self.methods(), ["GET"])
 
     def test_uncertain_writes_warn_after_exactly_one_post(self):
         self.rows = []
@@ -239,9 +314,10 @@ class HardeningTests(WireTestCase):
         ]
         for index, (args, response) in enumerate(cases):
             with self.subTest(case=index, command=args[:2]):
+                approved = self.approved_args(args)
                 self.opener.requests.clear()
                 self.post_response = response
-                self.assertTrue(self.error([*args, "--apply"]).endswith(WRITE_WARNING))
+                self.assertTrue(self.error(approved).endswith(WRITE_WARNING))
                 self.assertEqual(self.methods(), ["GET", "POST"])
 
     def test_connection_refused_warns_after_one_post(self):
@@ -250,28 +326,32 @@ class HardeningTests(WireTestCase):
                 raise urllib.error.URLError(ConnectionRefusedError("offline"))
             return self.response_for(request)
 
+        approved = self.approved_args(UPDATE)
+        self.opener.requests.clear()
         self.opener.response = fail_to_open
-        self.assertTrue(self.error([*UPDATE, "--apply"]).endswith(WRITE_WARNING))
+        self.assertTrue(self.error(approved).endswith(WRITE_WARNING))
         self.assertEqual(self.methods(), ["GET", "POST"])
 
     def test_definite_write_failures_do_not_warn(self):
+        approved = self.approved_args(UPDATE)
         for response in (self.http_error(400), self.http_error(400, TimeoutError("read failed")),
                          self.http_error(401), self.http_error(302),
                          b'{"success":"False","message":"No resource"}'):
             with self.subTest(response=response):
                 self.opener.requests.clear()
                 self.post_response = response
-                self.assertNotIn(WRITE_WARNING, self.error([*UPDATE, "--apply"]))
+                self.assertNotIn(WRITE_WARNING, self.error(approved))
                 self.assertEqual(self.methods(), ["GET", "POST"])
         self.opener.requests.clear()
-        self.assertNotIn(WRITE_WARNING, self.error(["tickets", "update", "1042", "--apply"]))
-        self.assertEqual(self.methods(), ["GET"])
+        self.assertIn("--preview-token", self.error(["tickets", "update", "1042", "--apply"]))
+        self.assertEqual(self.methods(), [])
 
     def test_read_failures_do_not_warn_or_send_post(self):
+        commands = (LIST, [*CREATE, "--apply"], self.approved_args(UPDATE), self.approved_args(NOTE))
         for failure in (TimeoutError("read failed"), http.client.IncompleteRead(b"partial"),
                         self.http_error(503, TimeoutError("read failed"))):
             self.read_failure = failure
-            for args in (LIST, [*CREATE, "--apply"], [*UPDATE, "--apply"], [*NOTE, "--apply"]):
+            for args in commands:
                 with self.subTest(failure=failure, command=args[:2]):
                     self.opener.requests.clear()
                     self.assertNotIn(WRITE_WARNING, self.error(args))
@@ -327,8 +407,10 @@ class HardeningTests(WireTestCase):
         self.sleep.assert_not_called()
 
     def test_wrong_ticket_id_blocks_update(self):
+        approved = self.approved_args(UPDATE)
+        self.opener.requests.clear()
         self.opener.response = wire_answer([{**self.ticket, "ticket_id": "1043"}])
-        self.assertIn("unexpected ticket_id", self.error([*UPDATE, "--apply"]))
+        self.assertIn("unexpected ticket_id", self.error(approved))
         self.assertEqual(self.methods(), ["GET"])
 
     def test_invalid_note_row_returns_json_error(self):
@@ -398,11 +480,12 @@ class ITFlow2612Tests(WireTestCase):
     """Behavior added for ITFlow 26.12 response shapes and agent-friendly listing."""
 
     def test_count_only_update_acknowledgement_is_success(self):
+        approved = self.approved_args(UPDATE)
         for body in (b'{"success":"True","count":1}', b'{"success":"True","count":"1"}'):
             with self.subTest(body=body):
                 self.opener.requests.clear()
                 self.post_response = body
-                result = self.success([*UPDATE, "--apply"])
+                result = self.success(approved)
                 self.assertEqual(result, {"updated": {"ticket_id": 1042, "reference": "TKT-1042"}})
                 self.assertEqual(self.methods(), ["GET", "POST"])
 
@@ -413,15 +496,19 @@ class ITFlow2612Tests(WireTestCase):
             (UPDATE, b'{"success":"True","count":true}'),
             (UPDATE, b'{"success":"True","count":-1}'),
             (UPDATE, b'{"success":"True","count":"1","data":{}}'),
+            (UPDATE, wire_answer([])),
+            (UPDATE, wire_answer([None])),
+            (UPDATE, wire_answer([{"insert_id": 12}])),
             (CREATE, b'{"success":"True","count":1}'),
             (NOTE, b'{"success":"True","count":1}'),
         ]
         self.rows = []
         for args, body in cases:
             with self.subTest(command=args[:2], body=body):
+                approved = self.approved_args(args)
                 self.opener.requests.clear()
                 self.post_response = body
-                self.assertTrue(self.error([*args, "--apply"]).endswith(WRITE_WARNING))
+                self.assertTrue(self.error(approved).endswith(WRITE_WARNING))
                 self.assertEqual(self.methods(), ["GET", "POST"])
 
     def test_open_newest_listing_filters_resolved_closed_and_sorts(self):
@@ -578,7 +665,9 @@ class VaultFlowTests(unittest.TestCase):
         self.assertEqual(result, {"created": {"ticket_id": 88, "reference": "TCK-88"}})
 
     def test_internal_note_can_resolve_without_email_or_time(self):
-        result = self.service.add_note(11, "Checked and fixed", status="resolved", apply=True)
+        args = (11, "Checked and fixed")
+        preview = self.service.add_note(*args, status="resolved")["preview"]
+        result = self.service.add_note(*args, status="resolved", apply=True, preview_token=preview["preview_token"])
         sent = self.api.calls[-1][3]
         self.assertEqual(sent["ticket_reply_type"], "Internal")
         self.assertEqual(sent["ticket_status"], 4)
@@ -592,7 +681,8 @@ class VaultFlowTests(unittest.TestCase):
         preview = self.service.add_note(11, "Checked", time="1:30")
         self.assertEqual(preview["preview"]["time_worked"], "01:30:00")
         self.assertFalse(any(call[0] == "POST" for call in self.api.calls))
-        result = self.service.add_note(11, "Checked", time="0:45", apply=True)
+        token = self.service.add_note(11, "Checked", time="0:45")["preview"]["preview_token"]
+        result = self.service.add_note(11, "Checked", time="0:45", apply=True, preview_token=token)
         sent = self.api.calls[-1][3]
         self.assertEqual(sent["ticket_reply_time_worked"], "00:45:00")
         self.assertEqual(sent["ticket_reply_type"], "Internal")
@@ -603,7 +693,7 @@ class VaultFlowTests(unittest.TestCase):
         for value in ("90", "1.5", "1:60", "0:00", "24:01", "100:00", "1:30:15", "-1:00", ""):
             with self.subTest(value=value):
                 with self.assertRaises(VaultFlowError):
-                    self.service.add_note(11, "Checked", time=value, apply=True)
+                    self.service.add_note(11, "Checked", time=value, apply=True, preview_token="0" * 64)
         self.assertFalse(any(call[0] == "POST" for call in self.api.calls))
         self.assertEqual(self.service.add_note(11, "Checked", time="24:00")["preview"]["time_worked"], "24:00:00")
 
@@ -640,7 +730,9 @@ class VaultFlowTests(unittest.TestCase):
         self.api.post_response = {"success": "True", "data": []}
         output = io.StringIO()
         with contextlib.redirect_stderr(output):
-            code = main(["notes", "add", "11", "--text", "Checked", "--apply"], service=self.service)
+            token = self.service.add_note(11, "Checked")["preview"]["preview_token"]
+            code = main(["notes", "add", "11", "--text", "Checked", "--apply", "--preview-token", token],
+                        service=self.service)
         self.assertEqual(code, 2)
         self.assertIn("may have succeeded", json.loads(output.getvalue())["error"])
         self.assertEqual(len([call for call in self.api.calls if call[0] == "POST"]), 1)
@@ -734,11 +826,14 @@ class ClientLookupTests(WireTestCase):
         self.assertEqual(self.service.client(client_name="Client 150")["client_id"], 150)
         self.assertEqual(len(self.opener.requests), 2)
 
-    def test_id_lookup_adds_name_and_survives_denied_client_read(self):
-        self.assertEqual(self.service.client(client_id=45)["client_name"], "Northwind Lending")
-        self.service._directory = None
-        self.client_failure = self.http_error(403, b"{}")
-        self.assertEqual(self.service.client(client_id=45), {"client_id": 45, "client_name": None})
+    def test_known_client_id_skips_directory_even_without_local_alias(self):
+        result = self.success(["tickets", "list", "--client-id", "45"])
+        self.assertEqual(result["client"], {"client_id": 45, "client_name": None})
+        self.assertEqual(self.methods(), ["GET"])
+        self.assertIn("/tickets/read.php", self.opener.requests[0].full_url)
+        self.assertEqual(self.service.client(client_id=7), {"client_id": 7, "client_name": "Example Dental"})
+        self.assertEqual(self.service.client(client_id=0), {"client_id": 0, "client_name": "Internal"})
+        self.assertEqual(self.methods(), ["GET"])
 
     def test_denied_name_lookup_explains_role_fix(self):
         self.client_failure = self.http_error(403, b"{}")
@@ -986,9 +1081,9 @@ class ContactAndPeopleTests(WireTestCase):
         self.assertEqual(preview["changes"], {"ticket_people": [21, 22]})
         self.assertEqual(preview["current"], {"ticket_people": [21]})
         self.assertEqual(preview["people_names"], {"21": "Pat Rivera", "22": "Sam Rivera"})
-        self.success(["tickets", "update", "1042", "--add-person", "sam", "--apply"])
-        self.success(["tickets", "update", "1042", "--remove-person", "pat", "--apply"])
-        self.success(["tickets", "update", "1042", "--clear-people", "--apply"])
+        self.success(self.approved_args(["tickets", "update", "1042", "--add-person", "sam"]))
+        self.success(self.approved_args(["tickets", "update", "1042", "--remove-person", "pat"]))
+        self.success(self.approved_args(["tickets", "update", "1042", "--clear-people"]))
         self.assertEqual([p["ticket_people"] for p in self.posted("tickets/update.php")], [[21, 22], [], []])
 
     def test_ticket_update_can_unlink_archived_contact_by_id(self):
@@ -1000,7 +1095,7 @@ class ContactAndPeopleTests(WireTestCase):
 
         self.opener.requests.clear()
         self.post_response = b'{"success":"True","count":1}'
-        self.success([*args, "--apply"])
+        self.success([*args, "--apply", "--preview-token", preview["preview_token"]])
         self.assertEqual(self.methods(), ["GET", "POST"])
         self.assertEqual(self.posted("tickets/update.php")[0]["ticket_people"], [21])
         self.assertIn("archived", self.error(["tickets", "update", "1042", "--add-person", "23"]))

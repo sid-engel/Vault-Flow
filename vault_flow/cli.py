@@ -105,6 +105,7 @@ def parser() -> argparse.ArgumentParser:
     update.add_argument("--remove-person", action="append", metavar="CONTACT", help="Unlink a contact (repeatable)")
     update.add_argument("--clear-people", action="store_true", help="Unlink every contact")
     update.add_argument("--apply", action="store_true")
+    update.add_argument("--preview-token", metavar="TOKEN", help="Token from the approved preview; required with --apply")
 
     notes = sub.add_parser("notes", help="Internal ticket notes only")
     note_sub = notes.add_subparsers(dest="command", required=True)
@@ -117,6 +118,7 @@ def parser() -> argparse.ArgumentParser:
     add.add_argument("--status", choices=["open", "on-hold", "resolved"], help="Status to set with this note")
     add.add_argument("--time", metavar="H:MM", help="Time worked to record on this note, e.g. 0:45 or 1:30")
     add.add_argument("--apply", action="store_true")
+    add.add_argument("--preview-token", metavar="TOKEN", help="Token from the approved preview; required with --apply")
 
     return root
 
@@ -185,14 +187,18 @@ def execute(args, service: TicketService):
         if args.command == "update":
             return service.update_ticket(
                 args.ticket_id, subject=args.subject, details=_file_or_text(args, "details"), priority=args.priority,
-                add_people=args.add_person, remove_people=args.remove_person, clear_people=args.clear_people, apply=args.apply,
+                add_people=args.add_person, remove_people=args.remove_person, clear_people=args.clear_people,
+                apply=args.apply, preview_token=args.preview_token,
             )
     if args.area == "notes":
         if args.command == "list":
             notes = service.notes(args.ticket_id)
             return {"notes": _briefed(notes, "ticket_reply") if args.brief else notes}
         if args.command == "add":
-            return service.add_note(args.ticket_id, _file_or_text(args, "text"), apply=args.apply, status=args.status, time=args.time)
+            return service.add_note(
+                args.ticket_id, _file_or_text(args, "text"), apply=args.apply, status=args.status,
+                time=args.time, preview_token=args.preview_token,
+            )
     raise VaultFlowError("Unknown command")
 
 

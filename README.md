@@ -19,7 +19,7 @@ It does **not** touch billing, invoices, billable flags, credentials, client doc
    - Turn on **API / service account** on the Sign in tab, then create an expiring key in **Admin > Users > API Keys**. Skip the credential-decryption password; Vault-Flow never uses it.
    - ITFlow docs: [users](https://docs.itflow.org/admin/users), [roles](https://docs.itflow.org/admin/roles), [key permissions](https://docs.itflow.org/api/permissions), [API keys](https://docs.itflow.org/admin/api-keys).
 3. `cp config.example.toml config.toml`, set `base_url` and `api_key`, then `chmod 600 config.toml`. It's Git-ignored; never `git add -f` it.
-4. Optional: map client names to IDs under `[clients]`. Aliases are checked first and need no Clients permission.
+4. Optional: map client names to IDs under `[clients]`. Aliases are checked first and need no Clients permission. With `--client-id`, the tool uses a local alias for the display name when available and skips the client directory.
 
 Run `./vault-flow` from anywhere, or `python3 -m pip install -e .`. Use `--config PATH` for a config elsewhere.
 
@@ -52,14 +52,16 @@ All output is JSON. Reads run immediately. **Writes only preview unless you add 
 ./vault-flow contacts find --client "Example Co" "pat@example.com"
 ./vault-flow tickets create --client "Example Co" --subject "Printer offline" --details-file issue.txt --person "pat@example.com"
 ./vault-flow tickets create --client "Example Co" --subject "Printer offline" --details-file issue.txt --person "pat@example.com" --apply
-./vault-flow notes add 42 --text-file findings.txt --time 1:30 --apply
+./vault-flow notes add 42 --text-file findings.txt --time 1:30
+# Review the output and replace PREVIEW_TOKEN with preview.preview_token.
+./vault-flow notes add 42 --text-file findings.txt --time 1:30 --apply --preview-token PREVIEW_TOKEN
 ```
 
 Things to know:
 
 - **People** (`--person`, `--add-person`) link the contacts a ticket is about. ITFlow never emails them. Since 26.12.13, API-created tickets get no contact by default.
 - **Time** is checked client-side because ITFlow silently stores a bad value as zero. The API can't set when the work happened, so ITFlow assumes it ended when the note was created. Log time during business hours if you use an after-hours rate.
-- **Previews** show the target ticket and the current values. They're a snapshot; changes made in ITFlow after the preview aren't detected.
+- **Ticket updates and internal notes** require `--apply --preview-token TOKEN`. Copy the token from `preview.preview_token` after reviewing the output. Apply compares the requested write and the current ticket snapshot with the preview. If either differs, review a fresh preview. An edit can still land in ITFlow between that check and the write.
 - **Transient reads** retry once after a short delay for timeouts, connection failures, interrupted responses, or HTTP 500, 502, 503, and 504. Malformed read results return a JSON error.
 - **Uncertain writes** (timeout, 5xx, bad acknowledgement) say `The write may have succeeded. Check ITFlow before retrying.` Writes are sent only once.
 - **Contact IDs** use a targeted ITFlow read. Name and email lookups still use the client contact directory to preserve matching behavior.
