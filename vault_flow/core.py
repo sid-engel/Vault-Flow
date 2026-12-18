@@ -83,18 +83,24 @@ GET_ENDPOINTS = {
     "tickets/read.php",
     "ticket_replies/read.php",
     "clients/read.php",
+    "contacts/read.php",
 }
 GET_FIELDS = {
     # Client reads exist only to turn a name into an ID; see safe_client().
     "clients/read.php": frozenset({"client_name", "limit", "offset"}),
     "tickets/read.php": frozenset({"ticket_id", "client_id", "limit", "offset"}),
     "ticket_replies/read.php": frozenset({"ticket_id", "client_id", "type", "limit", "offset"}),
+    # Contact reads are always one client's list; see safe_contact().
+    "contacts/read.php": frozenset({"client_id", "limit", "offset"}),
 }
 POST_FIELDS = {
     # No rate, net terms, tax, currency, or notes: rate/terms also create a billing contract.
     "clients/create.php": frozenset({"client_name", "client_type", "client_website", "client_referral", "client_abbreviation", "client_lead"}),
-    "tickets/create.php": frozenset({"client_id", "ticket_subject", "ticket_details", "ticket_priority"}),
-    "tickets/update.php": frozenset({"client_id", "ticket_id", "ticket_subject", "ticket_details", "ticket_priority"}),
+    # Basic identity only: no notes, primary/billing/technical flags, locations, or portal access.
+    "contacts/create.php": frozenset({"client_id", "contact_name", "contact_email", "contact_title", "contact_phone", "contact_mobile"}),
+    # ticket_people links client contacts the ticket is about; ITFlow never emails them.
+    "tickets/create.php": frozenset({"client_id", "ticket_subject", "ticket_details", "ticket_priority", "ticket_people"}),
+    "tickets/update.php": frozenset({"client_id", "ticket_id", "ticket_subject", "ticket_details", "ticket_priority", "ticket_people"}),
     # Time worked on an internal note is allowed; billable flags and invoicing are not.
     "ticket_replies/create.php": frozenset({"client_id", "ticket_id", "ticket_reply", "ticket_reply_type", "ticket_status", "ticket_reply_time_worked"}),
 }
@@ -106,6 +112,7 @@ STATUS_CLOSED = "5"
 BRIEF_TEXT_LIMIT = 500
 MAX_NOTE_MINUTES = 24 * 60
 WIRE_TIME = re.compile(r"\d{2}:[0-5]\d:00")
+EMAIL = re.compile(r"[^@\s<>,;\"']+@[^@\s<>,;\"']+\.[^@\s<>,;\"']+")
 
 
 def time_worked(value: str) -> str:
@@ -153,6 +160,8 @@ class ITFlowAPI:
                 raise VaultFlowError("Internal note read requires a ticket ID")
             if endpoint == "clients/read.php" and (not params or not ({"client_name", "limit"} & set(params))):
                 raise VaultFlowError("Client read requires a name or a page size")
+            if endpoint == "contacts/read.php" and (not params or type(params.get("client_id")) is not int or params["client_id"] < 1):
+                raise VaultFlowError("Contact read requires one client ID")
         elif method == "POST":
             allowed = POST_FIELDS.get(endpoint)
             if allowed is None or params is not None or not isinstance(payload, dict) or set(payload) - allowed:
@@ -161,6 +170,13 @@ class ITFlowAPI:
                 payload.get("ticket_reply_type") != "Internal" or payload.get("ticket_status", 2) not in (2, 3, 4)
             ):
                 raise VaultFlowError("Only internal notes and supported ticket statuses are allowed")
+            people = payload.get("ticket_people")
+            if "ticket_people" in payload and (
+                not isinstance(people, list) or any(type(i) is not int or i < 1 for i in people) or len(set(people)) != len(people)
+            ):
+                raise VaultFlowError("ticket_people must be a list of distinct positive contact IDs")
+            if endpoint == "contacts/create.php" and (type(payload.get("client_id")) is not int or payload["client_id"] < 1):
+                raise VaultFlowError("Contact create requires one client ID")
             worked = payload.get("ticket_reply_time_worked")
             if worked is not None and (not isinstance(worked, str) or not WIRE_TIME.fullmatch(worked) or worked == "00:00:00"):
                 raise VaultFlowError("Time worked must be HH:MM:00 and more than zero")
@@ -198,6 +214,13 @@ class ITFlowAPI:
                 raise VaultFlowError(
                     "ITFlow denied client creation (HTTP 403): the key's role needs Clients = Modify, and the agent must not "
                     "have an 'Only' client-access list (ITFlow blocks creates for restricted agents). No client was created."
+                ) from exc
+            if exc.code == 403 and endpoint == "contacts/read.php":
+                raise VaultFlowError("ITFlow denied the contact lookup (HTTP 403): give the API key's role Clients = Read") from exc
+            if exc.code == 403 and endpoint == "contacts/create.php":
+                raise VaultFlowError(
+                    "ITFlow denied contact creation (HTTP 403): the key's role needs Clients = Modify and access to this client. "
+                    "No contact was created."
                 ) from exc
             if exc.code == 401:
                 raise VaultFlowError("ITFlow returned HTTP 401: check that config.toml has the API key (not the credential-decryption password) and that the key is active") from exc
@@ -293,6 +316,8 @@ def safe_ticket(row: dict[str, Any]) -> dict[str, Any]:
         "ticket_status_name", "ticket_created_at", "ticket_updated_at",
     )
     out = {key: row.get(key) for key in keys if key in row}
+    if isinstance(row.get("ticket_people"), list):
+        out["ticket_people"] = sorted({int(i) for i in row["ticket_people"] if str(i).isdigit() and int(i) > 0})
     out["reference"] = str(row.get("ticket_prefix") or "") + str(row.get("ticket_number") or "")
     return out
 
@@ -309,6 +334,23 @@ def safe_client(row: dict[str, Any]) -> dict[str, Any] | None:
     return {"client_id": client_id, "client_name": name.strip(), "archived": bool(row.get("client_archived_at"))}
 
 
+def safe_contact(row: dict[str, Any]) -> dict[str, Any] | None:
+    """Keep a contact's ID, name, title, email, client, and archived flag; drop phones, notes, PINs, and portal fields."""
+    try:
+        contact_id = positive_id(row.get("contact_id"), "contact_id")
+        client_id = positive_id(row.get("contact_client_id"), "contact_client_id")
+    except VaultFlowError:
+        return None
+    name = row.get("contact_name")
+    if not isinstance(name, str) or not name.strip():
+        return None
+    def text(key):
+        value = row.get(key)
+        return value.strip() if isinstance(value, str) and value.strip() else None
+    return {"contact_id": contact_id, "contact_name": name.strip(), "contact_title": text("contact_title"),
+            "contact_email": text("contact_email"), "client_id": client_id, "archived": bool(row.get("contact_archived_at"))}
+
+
 def _words(value: str) -> list[str]:
     return re.findall(r"[0-9a-z]+", value.casefold())
 
@@ -323,6 +365,7 @@ class TicketService:
         self.api = api
         self.clients = clients or {}
         self._directory: list[dict[str, Any]] | None = None
+        self._contacts: dict[int, list[dict[str, Any]]] = {}
 
     def directory(self, max_records: int = 10_000) -> list[dict[str, Any]]:
         """Every client the key can see, reduced to ID, name, and archived flag."""
@@ -416,6 +459,105 @@ class TicketService:
             raise VaultFlowError(f"Client name matches only archived clients: {options}. Use --client-id if intended")
         raise VaultFlowError("No client visible to this API key matches that name; check ITFlow client access or use --client-id")
 
+    def contacts(self, client_id: int, *, max_records: int = 10_000) -> list[dict[str, Any]]:
+        """One client's contacts (archived included), reduced by safe_contact()."""
+        client_id = positive_id(client_id, "client_id")
+        if client_id not in self._contacts:
+            result: list[dict[str, Any]] = []
+            offset = 0
+            while True:
+                rows = self.api.request("GET", "contacts/read.php", params={"client_id": client_id, "limit": 100, "offset": offset})["data"]
+                found = (safe_contact(row) for row in rows if isinstance(row, dict))
+                result.extend(c for c in found if c and c["client_id"] == client_id)
+                if len(rows) < 100:
+                    break
+                if len(result) >= max_records:
+                    raise VaultFlowError("Contact list exceeds safe paging limit")
+                offset += 100
+            self._contacts[client_id] = sorted(result, key=lambda c: c["contact_name"].casefold())
+        return self._contacts[client_id]
+
+    def contact_list(self, client_id: int, *, include_archived: bool = False) -> list[dict[str, Any]]:
+        return [c for c in self.contacts(client_id) if include_archived or not c["archived"]]
+
+    def find_contacts(self, client_id: int, query: str) -> list[dict[str, Any]]:
+        """By contact ID, by email (exact), else exact name, then every name containing all the words given."""
+        query = required_text(query, "contact", 255)
+        contacts = self.contacts(client_id)
+        if query.isdigit():
+            return [c for c in contacts if c["contact_id"] == int(query)]
+        if "@" in query:
+            return [c for c in contacts if (c["contact_email"] or "").casefold() == query.casefold()]
+        exact = [c for c in contacts if c["contact_name"].casefold() == query.casefold()]
+        if exact:
+            return exact
+        words = _words(query)
+        if not words:
+            return []
+        return [c for c in contacts if all(any(w.startswith(word) for w in _words(c["contact_name"])) for word in words)]
+
+    def contact(self, client_id: int, query: str) -> dict[str, Any]:
+        """Exactly one active contact of this client, or an error listing the candidates."""
+        matches = self.find_contacts(client_id, query)
+        active = [c for c in matches if not c["archived"]]
+        if len(active) == 1:
+            return active[0]
+        if len(active) > 1:
+            options = "; ".join(f'{c["contact_name"]} <{c["contact_email"] or "no email"}> ({c["contact_id"]})' for c in active[:10])
+            raise VaultFlowError(f"Contact matches more than one person: {options}. Use their email or contact ID")
+        if matches:
+            options = "; ".join(f'{c["contact_name"]} ({c["contact_id"]})' for c in matches[:10])
+            raise VaultFlowError(f"Contact matches only archived contacts: {options}. Unarchive in ITFlow or pick someone else")
+        raise VaultFlowError(f"No contact at client {client_id} matches {query!r}. Check the vault Contact note or ask; create with contacts create")
+
+    def create_contact(self, client_id: int, name: str, email: str, *, title: str | None = None, phone: str | None = None,
+                       mobile: str | None = None, apply: bool = False, allow_duplicate: bool = False) -> dict[str, Any]:
+        client_id = positive_id(client_id, "client_id")
+        name = required_text(name, "contact name", 200)
+        email = required_text(email, "email", 200)
+        if not EMAIL.fullmatch(email):
+            raise VaultFlowError("email must be one plain address, e.g. pat@example.com")
+        fields: dict[str, Any] = {"client_id": client_id, "contact_name": name, "contact_email": email}
+        for key, value in (("contact_title", title), ("contact_phone", phone), ("contact_mobile", mobile)):
+            if value is not None:
+                fields[key] = required_text(value, key.removeprefix("contact_"), 200)
+        for key in ("contact_phone", "contact_mobile"):
+            if key in fields and not re.fullmatch(r"[0-9+().\- ]{7,30}", fields[key]):
+                raise VaultFlowError(f"{key.removeprefix('contact_')} must be a phone number")
+        contacts = self.contacts(client_id)
+        same_email = [c for c in contacts if (c["contact_email"] or "").casefold() == email.casefold()]
+        if same_email:
+            # ITFlow refuses a second contact with the same email at a client, so this is never overridable.
+            return {"blocked": "duplicate_email", "matches": same_email}
+        same_name = [c for c in contacts if c["contact_name"].casefold() == name.casefold()]
+        if same_name and not allow_duplicate:
+            return {"blocked": "possible_duplicate", "matches": same_name}
+        similar = [c for c in self.find_contacts(client_id, name) if c not in same_name]
+        plan = {"action": "create_contact", "fields": fields, "similar_contacts": similar[:10]}
+        if not apply:
+            return {"preview": plan}
+        answer = self.api.request("POST", "contacts/create.php", payload=fields)
+        contact_id = write_insert_id(answer, "contact_id")
+        self._contacts.pop(client_id, None)
+        result: dict[str, Any] = {"created": {"contact_id": contact_id, "contact_name": name, "client_id": client_id}}
+        try:
+            visible = any(c["contact_id"] == contact_id for c in self.contacts(client_id))
+        except VaultFlowError:
+            visible = False
+        if not visible:
+            result["warning"] = "Contact created but not visible in this client's contact list. Check ITFlow before linking it."
+        return result
+
+    def people(self, client_id: int, refs: list[str]) -> list[dict[str, Any]]:
+        """Resolve contact IDs, emails, or names to this client's active contacts, for ticket_people."""
+        if client_id == 0:
+            raise VaultFlowError("Internal tickets have no client contacts to link")
+        found: dict[int, dict[str, Any]] = {}
+        for ref in refs:
+            person = self.contact(client_id, ref)
+            found[person["contact_id"]] = {"contact_id": person["contact_id"], "contact_name": person["contact_name"]}
+        return sorted(found.values(), key=lambda c: c["contact_id"])
+
     def ticket(self, ticket_id: int) -> dict[str, Any]:
         ticket_id = positive_id(ticket_id, "ticket_id")
         rows = self.api.request("GET", "tickets/read.php", params={"ticket_id": ticket_id})["data"]
@@ -464,7 +606,8 @@ class TicketService:
                 raise VaultFlowError("Note list exceeds safe paging limit")
             offset += 100
 
-    def create_ticket(self, client_id: int, subject: str, details: str, priority: str = "Medium", *, apply: bool = False, allow_duplicate: bool = False) -> dict[str, Any]:
+    def create_ticket(self, client_id: int, subject: str, details: str, priority: str = "Medium", *, apply: bool = False,
+                      allow_duplicate: bool = False, people: list[str] | None = None) -> dict[str, Any]:
         client_id = positive_id(client_id, "client_id", allow_zero=True)
         subject = required_text(subject, "subject", 255)
         details = required_text(details, "details")
@@ -473,13 +616,21 @@ class TicketService:
         matches = [t for t in self.tickets(client_id) if t.get("ticket_subject", "").strip().casefold() == subject.casefold() and str(t.get("ticket_status")) != "5"]
         if matches and not allow_duplicate:
             return {"blocked": "possible_duplicate", "matches": matches}
+        linked = self.people(client_id, people) if people else []
         plan = {"action": "create_ticket", "client_id": client_id, "subject": subject, "details": details, "priority": priority}
+        if linked:
+            plan["people"] = linked
         if not apply:
             return {"preview": plan}
-        answer = self.api.request("POST", "tickets/create.php", payload={"client_id": client_id, "ticket_subject": subject, "ticket_details": render_text(details), "ticket_priority": priority})
+        payload = {"client_id": client_id, "ticket_subject": subject, "ticket_details": render_text(details), "ticket_priority": priority}
+        if linked:
+            payload["ticket_people"] = [c["contact_id"] for c in linked]
+        answer = self.api.request("POST", "tickets/create.php", payload=payload)
         return {"created": {"ticket_id": write_insert_id(answer, "ticket_id"), "reference": answer.get("ticket_reference")}}
 
-    def update_ticket(self, ticket_id: int, *, subject: str | None = None, details: str | None = None, priority: str | None = None, apply: bool = False) -> dict[str, Any]:
+    def update_ticket(self, ticket_id: int, *, subject: str | None = None, details: str | None = None, priority: str | None = None,
+                      add_people: list[str] | None = None, remove_people: list[str] | None = None, clear_people: bool = False,
+                      apply: bool = False) -> dict[str, Any]:
         ticket = self.ticket(ticket_id)
         if str(ticket.get("ticket_status")) == "5":
             raise VaultFlowError("Closed tickets cannot be updated")
@@ -492,12 +643,28 @@ class TicketService:
             if priority not in {"Low", "Medium", "High", "Urgent"}:
                 raise VaultFlowError("priority must be Low, Medium, High, or Urgent")
             changes["ticket_priority"] = priority
+        if add_people or remove_people or clear_people:
+            if clear_people and (add_people or remove_people):
+                raise VaultFlowError("Use clear_people alone, not with people to add or remove")
+            if "ticket_people" not in ticket:
+                raise VaultFlowError("ITFlow did not return this ticket's people; it needs ITFlow 26.12.13 (database 4.8.6) or later")
+            client_id = positive_id(ticket["ticket_client_id"], "client_id", allow_zero=True)
+            current = set(ticket["ticket_people"])
+            added = {c["contact_id"] for c in self.people(client_id, add_people)} if add_people else set()
+            removed = {c["contact_id"] for c in self.people(client_id, remove_people)} if remove_people else set()
+            wanted = set() if clear_people else (current | added) - removed
+            if wanted == current:
+                raise VaultFlowError("The ticket's people would not change")
+            changes["ticket_people"] = sorted(wanted)
         if not changes:
             raise VaultFlowError("Specify at least one ticket field to update")
         plan = {"action": "update_ticket", "ticket_id": ticket_id, "client_id": ticket["ticket_client_id"], "changes": changes}
         if not apply:
             plan["target"] = {"reference": ticket["reference"], "subject": ticket.get("ticket_subject")}
             plan["current"] = {field: ticket.get(field) for field in changes}
+            if "ticket_people" in changes:
+                names = {c["contact_id"]: c["contact_name"] for c in self.contacts(positive_id(ticket["ticket_client_id"], "client_id"))}
+                plan["people_names"] = {str(i): names.get(i) for i in sorted(set(changes["ticket_people"]) | set(ticket["ticket_people"]))}
             return {"preview": plan}
         self.api.request("POST", "tickets/update.php", payload={"ticket_id": ticket_id, "client_id": ticket["ticket_client_id"], **changes})
         return {"updated": {"ticket_id": ticket_id, "reference": ticket["reference"]}}

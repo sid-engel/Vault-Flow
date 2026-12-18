@@ -19,6 +19,9 @@ def _client_selector(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--client-id", type=int, help="ITFlow client ID; 0 means an internal ticket")
 
 
+PERSON_HELP = "Client contact the ticket is about: contact ID, email, or name (repeatable). Linked, never emailed"
+
+
 def _text_selector(parser: argparse.ArgumentParser, label: str) -> None:
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument(f"--{label}", help=f"{label.capitalize()} as plain text")
@@ -54,6 +57,24 @@ def parser() -> argparse.ArgumentParser:
     client_create.add_argument("--allow-duplicate", action="store_true", help="Allow an exact-name match")
     client_create.add_argument("--apply", action="store_true", help="Perform the write; otherwise preview")
 
+    contacts = sub.add_parser("contacts", help="Find or create a client's contacts (ID, name, title, email only)")
+    contact_sub = contacts.add_subparsers(dest="command", required=True)
+    contact_list = contact_sub.add_parser("list", help="List a client's contacts")
+    _client_selector(contact_list)
+    contact_list.add_argument("--archived", action="store_true", help="Include archived contacts")
+    contact_find = contact_sub.add_parser("find", help="Resolve a contact ID, email, or name to one contact")
+    _client_selector(contact_find)
+    contact_find.add_argument("query")
+    contact_create = contact_sub.add_parser("create", help="Create a contact at a client, after a duplicate check")
+    _client_selector(contact_create)
+    contact_create.add_argument("--name", required=True, help="Full name")
+    contact_create.add_argument("--email", required=True, help="ITFlow requires an email; never guess one")
+    contact_create.add_argument("--title")
+    contact_create.add_argument("--phone")
+    contact_create.add_argument("--mobile")
+    contact_create.add_argument("--allow-duplicate", action="store_true", help="Allow an exact-name match (never a duplicate email)")
+    contact_create.add_argument("--apply", action="store_true", help="Perform the write; otherwise preview")
+
     tickets = sub.add_parser("tickets", help="Read and manage tickets")
     ticket_sub = tickets.add_subparsers(dest="command", required=True)
     listing = ticket_sub.add_parser("list", help="List a client's tickets")
@@ -70,15 +91,19 @@ def parser() -> argparse.ArgumentParser:
     create.add_argument("--subject", required=True)
     _text_selector(create, "details")
     create.add_argument("--priority", choices=["Low", "Medium", "High", "Urgent"], default="Medium")
+    create.add_argument("--person", action="append", metavar="CONTACT", help=PERSON_HELP)
     create.add_argument("--allow-duplicate", action="store_true", help="Allow an exact-subject open/resolved match")
     create.add_argument("--apply", action="store_true", help="Perform the write; otherwise preview")
-    update = ticket_sub.add_parser("update", help="Change subject, details, or priority")
+    update = ticket_sub.add_parser("update", help="Change subject, details, priority, or the people it's about")
     update.add_argument("ticket_id", type=int)
     update.add_argument("--subject")
     details_group = update.add_mutually_exclusive_group()
     details_group.add_argument("--details")
     details_group.add_argument("--details-file", metavar="PATH")
     update.add_argument("--priority", choices=["Low", "Medium", "High", "Urgent"])
+    update.add_argument("--add-person", action="append", metavar="CONTACT", help=PERSON_HELP + "; keeps those already linked")
+    update.add_argument("--remove-person", action="append", metavar="CONTACT", help="Unlink a contact (repeatable)")
+    update.add_argument("--clear-people", action="store_true", help="Unlink every contact")
     update.add_argument("--apply", action="store_true")
 
     notes = sub.add_parser("notes", help="Internal ticket notes only")
@@ -124,6 +149,20 @@ def execute(args, service: TicketService):
                 abbreviation=args.abbreviation, lead=args.lead, apply=args.apply, allow_duplicate=args.allow_duplicate,
             )
         return {"client": service.client(client_name=args.name)}
+    if args.area == "contacts":
+        client = service.client(client_id=args.client_id, client_name=args.client)
+        if client["client_id"] == 0:
+            raise VaultFlowError("Internal (client 0) has no contacts")
+        if args.command == "list":
+            return {"client": client, "contacts": service.contact_list(client["client_id"], include_archived=args.archived)}
+        if args.command == "find":
+            return {"client": client, "contact": service.contact(client["client_id"], args.query)}
+        if args.command == "create":
+            result = service.create_contact(
+                client["client_id"], args.name, args.email, title=args.title, phone=args.phone, mobile=args.mobile,
+                apply=args.apply, allow_duplicate=args.allow_duplicate,
+            )
+            return {"client": client, **result}
     if args.area == "tickets":
         if args.command == "list":
             if not 1 <= args.limit <= 1000:
@@ -140,11 +179,14 @@ def execute(args, service: TicketService):
             client = service.client(client_id=args.client_id, client_name=args.client)
             result = service.create_ticket(
                 client["client_id"], args.subject, _file_or_text(args, "details"), args.priority,
-                apply=args.apply, allow_duplicate=args.allow_duplicate,
+                apply=args.apply, allow_duplicate=args.allow_duplicate, people=args.person,
             )
             return {"client": client, **result}
         if args.command == "update":
-            return service.update_ticket(args.ticket_id, subject=args.subject, details=_file_or_text(args, "details"), priority=args.priority, apply=args.apply)
+            return service.update_ticket(
+                args.ticket_id, subject=args.subject, details=_file_or_text(args, "details"), priority=args.priority,
+                add_people=args.add_person, remove_people=args.remove_person, clear_people=args.clear_people, apply=args.apply,
+            )
     if args.area == "notes":
         if args.command == "list":
             notes = service.notes(args.ticket_id)

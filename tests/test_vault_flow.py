@@ -716,3 +716,151 @@ class ClientLookupTests(WireTestCase):
     def test_create_rejects_long_abbreviation_and_blank_name(self):
         self.assertIn("abbreviation", self.error(["clients", "create", "--name", "X Co", "--abbreviation", "TOOLONG"]))
         self.assertIn("client name", self.error(["clients", "create", "--name", "  "]))
+
+
+def contact_row(contact_id, name, email, client_id=7, archived=None, title="Office Manager"):
+    return {
+        "contact_id": str(contact_id), "contact_name": name, "contact_email": email, "contact_title": title,
+        "contact_client_id": str(client_id), "contact_archived_at": archived, "contact_phone": "5551234567",
+        "contact_notes": "alarm code 4321", "contact_pin": "9876", "contact_password_hash": "$2y$hash", "tags": [],
+    }
+
+
+class ContactAndPeopleTests(WireTestCase):
+    def setUp(self):
+        super().setUp()
+        self.contact_rows = [
+            contact_row(21, "Pat Rivera", "pat@dental.example"),
+            contact_row(22, "Sam Rivera", "sam@dental.example"),
+            contact_row(23, "Lee Old", "lee@dental.example", archived="2025-01-01 00:00:00"),
+            contact_row(99, "Other Client", "other@else.example", client_id=8),
+        ]
+        self.ticket["ticket_people"] = [21]
+        base = self.response_for
+
+        def respond(request):
+            parsed = urlsplit(request.full_url)
+            if request.get_method() == "GET" and parsed.path.endswith("/contacts/read.php"):
+                query = parse_qs(parsed.query)
+                self.assertEqual(query["client_id"], ["7"])
+                offset, limit = int(query["offset"][0]), int(query["limit"][0])
+                rows = self.contact_rows[offset:offset + limit]
+                return wire_answer(rows) if rows else EMPTY_WIRE_ANSWER
+            return base(request)
+
+        self.opener.response = respond
+
+    def posted(self, endpoint):
+        payloads = [json.loads(r.data) for r in self.opener.requests
+                    if r.get_method() == "POST" and r.full_url.endswith("/" + endpoint)]
+        for payload in payloads:
+            payload.pop("api_key")
+        return payloads
+
+    def test_list_keeps_identity_only_and_hides_archived_and_other_clients(self):
+        contacts = self.success(["contacts", "list", "--client", "Example Dental"])["contacts"]
+        self.assertEqual([c["contact_id"] for c in contacts], [21, 22])
+        self.assertEqual(set(contacts[0]), {"contact_id", "contact_name", "contact_title", "contact_email", "client_id", "archived"})
+        dumped = json.dumps(contacts)
+        for secret in ("4321", "9876", "$2y$hash", "5551234567"):
+            self.assertNotIn(secret, dumped)
+        archived = self.success(["contacts", "list", "--client-id", "7", "--archived"])["contacts"]
+        self.assertEqual([c["contact_id"] for c in archived], [23, 21, 22])
+
+    def test_find_by_email_name_and_id(self):
+        for query in ("PAT@dental.example", "pat", "Pat Rivera", "21"):
+            with self.subTest(query=query):
+                self.assertEqual(self.success(["contacts", "find", "--client-id", "7", query])["contact"]["contact_id"], 21)
+
+    def test_find_ambiguous_archived_and_missing_are_errors(self):
+        self.assertIn("Pat Rivera <pat@dental.example> (21)", self.error(["contacts", "find", "--client-id", "7", "rivera"]))
+        self.assertIn("archived", self.error(["contacts", "find", "--client-id", "7", "lee"]))
+        self.assertIn("No contact", self.error(["contacts", "find", "--client-id", "7", "nobody"]))
+        self.assertIn("No contact", self.error(["contacts", "find", "--client-id", "7", "other@else.example"]))
+        self.assertIn("no contacts", self.error(["contacts", "list", "--client-id", "0"]))
+
+    def test_contact_allowlist(self):
+        with self.assertRaises(VaultFlowError):
+            self.api.request("GET", "contacts/read.php", params={"limit": 100})
+        with self.assertRaises(VaultFlowError):
+            self.api.request("GET", "contacts/read.php", params={"client_id": 7, "contact_email": "pat@dental.example"})
+        base = {"client_id": 7, "contact_name": "X", "contact_email": "x@dental.example"}
+        for field in ("contact_notes", "contact_primary", "contact_billing", "contact_technical", "contact_important", "contact_location_ids", "contact_pin"):
+            with self.subTest(field=field), self.assertRaises(VaultFlowError):
+                self.api.request("POST", "contacts/create.php", payload={**base, field: "1"})
+        for endpoint in ("contacts/update.php", "contacts/archive.php", "contacts/delete.php"):
+            with self.subTest(endpoint=endpoint), self.assertRaises(VaultFlowError):
+                self.api.request("POST", endpoint, payload=base)
+        with self.assertRaises(VaultFlowError):
+            self.api.request("POST", "contacts/create.php", payload={**base, "client_id": 0})
+        for people in ([0], ["21"], [21, 21], "21"):
+            with self.subTest(people=people), self.assertRaises(VaultFlowError):
+                self.api.request("POST", "tickets/update.php", payload={"ticket_id": 1, "client_id": 7, "ticket_people": people})
+        self.assertEqual(self.opener.requests, [])
+
+    def test_create_contact_previews_then_applies_allowed_fields(self):
+        args = ["contacts", "create", "--client-id", "7", "--name", "Jo Rivera", "--email", "jo@dental.example", "--title", "Assistant"]
+        preview = self.success(args)["preview"]
+        self.assertEqual(preview["fields"], {"client_id": 7, "contact_name": "Jo Rivera", "contact_email": "jo@dental.example", "contact_title": "Assistant"})
+        self.assertEqual([c["contact_id"] for c in preview["similar_contacts"]], [])
+        self.assertEqual(self.posted("contacts/create.php"), [])
+        self.post_response = wire_answer([{"insert_id": 30}])
+        original = self.opener.response
+
+        def respond(request):
+            if request.get_method() == "POST":
+                self.contact_rows.append(contact_row(30, "Jo Rivera", "jo@dental.example"))
+            return original(request)
+
+        self.opener.response = respond
+        result = self.success(args + ["--phone", "(555) 123-4567", "--apply"])
+        self.assertEqual(result["created"], {"contact_id": 30, "contact_name": "Jo Rivera", "client_id": 7})
+        self.assertNotIn("warning", result)
+        self.assertEqual(self.posted("contacts/create.php"), [{**preview["fields"], "contact_phone": "(555) 123-4567"}])
+
+    def test_create_contact_blocks_duplicates_and_bad_input(self):
+        code, stdout, _ = self.cli(["contacts", "create", "--client-id", "7", "--name", "Someone", "--email", "LEE@dental.example", "--apply", "--allow-duplicate"])
+        self.assertEqual((code, json.loads(stdout)["blocked"]), (3, "duplicate_email"))
+        code, stdout, _ = self.cli(["contacts", "create", "--client-id", "7", "--name", "pat rivera", "--email", "pat2@dental.example", "--apply"])
+        self.assertEqual((code, json.loads(stdout)["blocked"]), (3, "possible_duplicate"))
+        self.assertIn("preview", self.success(["contacts", "create", "--client-id", "7", "--name", "pat rivera", "--email", "pat2@dental.example", "--allow-duplicate"]))
+        self.assertEqual(self.posted("contacts/create.php"), [])
+        self.assertIn("email", self.error(["contacts", "create", "--client-id", "7", "--name", "X", "--email", "a@b.c, d@e.f"]))
+        self.assertIn("phone", self.error(["contacts", "create", "--client-id", "7", "--name", "X", "--email", "x@d.example", "--phone", "call me"]))
+
+    def test_create_contact_warns_when_not_visible(self):
+        self.post_response = wire_answer([{"insert_id": 31}])
+        result = self.success(["contacts", "create", "--client-id", "7", "--name", "Ghost", "--email", "ghost@dental.example", "--apply"])
+        self.assertIn("warning", result)
+
+    def test_ticket_show_includes_people(self):
+        self.ticket["ticket_people"] = [22, 21, "x"]
+        self.assertEqual(self.success(["tickets", "show", "1042"])["ticket"]["ticket_people"], [21, 22])
+
+    def test_ticket_create_links_people_by_name_and_email(self):
+        NEW_TICKET = ["tickets", "create", "--client-id", "7", "--subject", "Email setup", "--details", "New hire"]
+        preview = self.success(NEW_TICKET + ["--person", "pat", "--person", "sam@dental.example", "--person", "21"])["preview"]
+        self.assertEqual(preview["people"], [{"contact_id": 21, "contact_name": "Pat Rivera"}, {"contact_id": 22, "contact_name": "Sam Rivera"}])
+        self.success(NEW_TICKET + ["--person", "pat", "--apply"])
+        self.assertEqual(self.posted("tickets/create.php")[0]["ticket_people"], [21])
+        self.assertNotIn("ticket_people", json.loads(json.dumps(self.success(NEW_TICKET)["preview"])))
+        self.assertIn("No contact", self.error(NEW_TICKET + ["--person", "nobody"]))
+        self.assertIn("Internal", self.error(["tickets", "create", "--client-id", "0", "--subject", "X", "--details", "Y", "--person", "pat"]))
+
+    def test_ticket_update_adds_removes_and_clears_people(self):
+        self.post_response = b'{"success":"True","count":1}'
+        preview = self.success(["tickets", "update", "1042", "--add-person", "sam"])["preview"]
+        self.assertEqual(preview["changes"], {"ticket_people": [21, 22]})
+        self.assertEqual(preview["current"], {"ticket_people": [21]})
+        self.assertEqual(preview["people_names"], {"21": "Pat Rivera", "22": "Sam Rivera"})
+        self.success(["tickets", "update", "1042", "--add-person", "sam", "--apply"])
+        self.success(["tickets", "update", "1042", "--remove-person", "pat", "--apply"])
+        self.success(["tickets", "update", "1042", "--clear-people", "--apply"])
+        self.assertEqual([p["ticket_people"] for p in self.posted("tickets/update.php")], [[21, 22], [], []])
+
+    def test_ticket_update_people_errors(self):
+        self.assertIn("would not change", self.error(["tickets", "update", "1042", "--add-person", "pat"]))
+        self.assertIn("clear_people alone", self.error(["tickets", "update", "1042", "--clear-people", "--add-person", "sam"]))
+        del self.ticket["ticket_people"]
+        self.assertIn("4.8.6", self.error(["tickets", "update", "1042", "--add-person", "sam"]))
+        self.assertEqual(self.posted("tickets/update.php"), [])
