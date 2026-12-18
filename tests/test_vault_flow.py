@@ -7,9 +7,10 @@ import unittest
 import urllib.error
 from urllib.parse import parse_qs, urlsplit
 from pathlib import Path
+from unittest.mock import patch
 
 from vault_flow.cli import main
-from vault_flow.core import WRITE_WARNING, Config, ITFlowAPI, TicketService, VaultFlowError, plain_text
+from vault_flow.core import READ_RETRY_DELAY, WRITE_WARNING, Config, ITFlowAPI, TicketService, VaultFlowError, plain_text
 
 
 def ticket(ticket_id, subject, status="2", client_id="7"):
@@ -97,6 +98,9 @@ class WireTestCase(unittest.TestCase):
         self.opener = FakeOpener(self.response_for)
         self.api = ITFlowAPI(self.config, self.opener)
         self.service = TicketService(self.api, clients=self.config.clients)
+        sleep_patch = patch("vault_flow.core.time.sleep")
+        self.sleep = sleep_patch.start()
+        self.addCleanup(sleep_patch.stop)
 
     def response_for(self, request):
         parsed = urlsplit(request.full_url)
@@ -117,7 +121,9 @@ class WireTestCase(unittest.TestCase):
         else:
             offset = int(query.get("offset", ["0"])[0])
             limit = int(query.get("limit", ["100"])[0])
-            rows = self.rows[offset:offset + limit]
+            client_id = query.get("client_id", [None])[0]
+            rows = [row for row in self.rows if client_id is None or str(row["ticket_client_id"]) == client_id]
+            rows = rows[offset:offset + limit]
         return wire_answer(rows) if rows else EMPTY_WIRE_ANSWER
 
     def cli(self, args):
@@ -269,7 +275,70 @@ class HardeningTests(WireTestCase):
                 with self.subTest(failure=failure, command=args[:2]):
                     self.opener.requests.clear()
                     self.assertNotIn(WRITE_WARNING, self.error(args))
-                    self.assertEqual(self.methods(), ["GET"])
+                    self.assertEqual(self.methods(), ["GET", "GET"])
+
+    def test_transient_reads_recover_after_one_retry(self):
+        for failure in (urllib.error.URLError(TimeoutError("connect timed out")),
+                        http.client.IncompleteRead(b"partial"), self.http_error(503)):
+            with self.subTest(failure=failure):
+                self.opener.requests.clear()
+                self.sleep.reset_mock()
+
+                def respond(request):
+                    if len(self.opener.requests) == 1:
+                        if isinstance(failure, urllib.error.URLError):
+                            raise failure
+                        return failure
+                    return self.response_for(request)
+
+                self.opener.response = respond
+                result = self.success(LIST)
+                self.assertEqual(result["tickets"][0]["ticket_id"], "1042")
+                self.assertEqual(self.methods(), ["GET", "GET"])
+                self.assertEqual(self.opener.requests[0].full_url, self.opener.requests[1].full_url)
+                self.sleep.assert_called_once_with(READ_RETRY_DELAY)
+
+    def test_permanent_read_errors_are_not_retried(self):
+        for status in (302, 400, 401, 403, 429):
+            with self.subTest(status=status):
+                self.opener.requests.clear()
+                self.read_failure = self.http_error(status)
+                self.assertNotIn(WRITE_WARNING, self.error(LIST))
+                self.assertEqual(self.methods(), ["GET"])
+        self.sleep.assert_not_called()
+
+    def test_invalid_ticket_rows_block_create_without_post(self):
+        cases = (
+            (wire_answer([None]), "invalid row"),
+            (wire_answer([{**self.ticket, "ticket_id": True}]), "invalid ticket_id"),
+            (wire_answer([{**self.ticket, "ticket_status": 4.2}]), "invalid ticket_status"),
+            (wire_answer([{**self.ticket, "ticket_subject": None}]), "invalid ticket_subject"),
+            (wire_answer([{**self.ticket, "ticket_client_id": "8"}]), "outside the requested client"),
+            (json.dumps({"success": "True", "count": 2, "data": [self.ticket]}).encode(), "invalid row count"),
+            (b'{"message":"No resource (for this client and company) with the specified parameter(s)."}',
+             "invalid success flag"),
+        )
+        for response, message in cases:
+            with self.subTest(message=message):
+                self.opener.requests.clear()
+                self.opener.response = response
+                self.assertIn(message, self.error([*CREATE, "--apply"]))
+                self.assertEqual(self.methods(), ["GET"])
+        self.sleep.assert_not_called()
+
+    def test_wrong_ticket_id_blocks_update(self):
+        self.opener.response = wire_answer([{**self.ticket, "ticket_id": "1043"}])
+        self.assertIn("unexpected ticket_id", self.error([*UPDATE, "--apply"]))
+        self.assertEqual(self.methods(), ["GET"])
+
+    def test_invalid_note_row_returns_json_error(self):
+        base = self.response_for
+        self.opener.response = lambda request: (
+            wire_answer([{"ticket_reply_id": 12}])
+            if "/ticket_replies/read.php" in request.full_url else base(request)
+        )
+        self.assertIn("invalid ticket_reply_type", self.error(["notes", "list", "1042"]))
+        self.assertEqual(self.methods(), ["GET", "GET"])
 
     def test_list_accuracy_at_page_and_limit_boundaries(self):
         for limit, total in ((50, 0), (50, 49), (50, 50), (50, 51), (100, 100), (100, 101), (1000, 1001)):
@@ -299,7 +368,7 @@ class HardeningTests(WireTestCase):
         self.opener.response = fail_extra_page
         self.rows = [ticket(i, f"Example issue {i}") for i in range(1, 101)]
         self.assertNotIn(WRITE_WARNING, self.error([*LIST, "--limit", "100"]))
-        self.assertEqual(self.methods(), ["GET", "GET"])
+        self.assertEqual(self.methods(), ["GET", "GET", "GET"])
 
     def test_duplicate_check_blocks_match_beyond_first_page(self):
         self.rows = [ticket(i, f"Example issue {i}") for i in range(1, 101)] + [self.ticket]
@@ -464,6 +533,7 @@ class VaultFlowTests(unittest.TestCase):
         with self.assertRaises(VaultFlowError):
             api.request("GET", "tasks/read.php", params={"ticket_id": 11})
         self.assertEqual(len(opener.requests), 1)
+        opener.response = wire_answer([ticket(11, "Test")])
         api.request("GET", "tickets/read.php", params={"ticket_id": 11})
         self.assertEqual(opener.requests[1].get_method(), "GET")
         self.assertEqual(json.loads(opener.requests[1].data), {"api_key": "test-key"})
@@ -691,6 +761,12 @@ class ClientLookupTests(WireTestCase):
         return [json.loads(r.data) for r in self.opener.requests
                 if r.get_method() == "POST" and r.full_url.endswith("/clients/create.php")]
 
+    def test_invalid_client_row_blocks_create(self):
+        self.client_rows = [client_row(45, "Northwind Lending"), client_row("invalid", "Potential duplicate")]
+        error = self.error(["clients", "create", "--name", "Potential duplicate", "--apply"])
+        self.assertIn("invalid client_id", error)
+        self.assertEqual(self.methods(), ["GET"])
+
     def test_create_previews_without_writing_and_flags_similar_names(self):
         result = self.success(["clients", "create", "--name", "Northwind Credit", "--type", "Mortgage", "--lead"])
         self.assertEqual(result["preview"]["fields"], {"client_name": "Northwind Credit", "client_lead": 1, "client_type": "Mortgage"})
@@ -765,8 +841,11 @@ class ContactAndPeopleTests(WireTestCase):
             if request.get_method() == "GET" and parsed.path.endswith("/contacts/read.php"):
                 query = parse_qs(parsed.query)
                 self.assertEqual(query["client_id"], ["7"])
-                offset, limit = int(query["offset"][0]), int(query["limit"][0])
-                rows = self.contact_rows[offset:offset + limit]
+                if "contact_id" in query:
+                    rows = [row for row in self.contact_rows if row["contact_id"] == query["contact_id"][0]]
+                else:
+                    offset, limit = int(query["offset"][0]), int(query["limit"][0])
+                    rows = self.contact_rows[offset:offset + limit]
                 return wire_answer(rows) if rows else EMPTY_WIRE_ANSWER
             return base(request)
 
@@ -805,6 +884,18 @@ class ContactAndPeopleTests(WireTestCase):
         for query in ("PAT@dental.example", "pat", "Pat Rivera", "21"):
             with self.subTest(query=query):
                 self.assertEqual(self.success(["contacts", "find", "--client-id", "7", query])["contact"]["contact_id"], 21)
+
+    def test_contact_id_lookup_uses_one_targeted_read_and_checks_client(self):
+        self.contact_rows.extend(
+            contact_row(i, "Example Person", f"person{i}@dental.example") for i in range(100, 300)
+        )
+        args = ["contacts", "find", "--client-id", "7"]
+        self.assertEqual(self.success([*args, "299"])["contact"]["contact_id"], 299)
+        self.assertEqual(self.methods(), ["GET"])
+        query = parse_qs(urlsplit(self.opener.requests[0].full_url).query)
+        self.assertEqual(query, {"contact_id": ["299"], "client_id": ["7"]})
+        self.assertIn("No contact", self.error([*args, "99"]))
+        self.assertIn("archived", self.error([*args, "23"]))
 
     def test_find_ambiguous_archived_and_missing_are_errors(self):
         self.assertIn("Pat Rivera <pat@dental.example> (21)", self.error(["contacts", "find", "--client-id", "7", "rivera"]))
@@ -850,6 +941,8 @@ class ContactAndPeopleTests(WireTestCase):
         result = self.success(args + ["--phone", "(555) 123-4567", "--apply"])
         self.assertEqual(result["created"], {"contact_id": 30, "contact_name": "Jo Rivera", "client_id": 7})
         self.assertNotIn("warning", result)
+        query = parse_qs(urlsplit(self.opener.requests[-1].full_url).query)
+        self.assertEqual(query, {"contact_id": ["30"], "client_id": ["7"]})
         self.assertEqual(self.posted("contacts/create.php"), [{**preview["fields"], "contact_phone": "(555) 123-4567"}])
 
     def test_create_contact_blocks_duplicates_and_bad_input(self):
@@ -861,6 +954,12 @@ class ContactAndPeopleTests(WireTestCase):
         self.assertEqual(self.posted("contacts/create.php"), [])
         self.assertIn("email", self.error(["contacts", "create", "--client-id", "7", "--name", "X", "--email", "a@b.c, d@e.f"]))
         self.assertIn("phone", self.error(["contacts", "create", "--client-id", "7", "--name", "X", "--email", "x@d.example", "--phone", "call me"]))
+
+    def test_invalid_contact_row_blocks_create(self):
+        self.contact_rows = [contact_row(21, "Pat Rivera", ["pat@dental.example"])]
+        args = ["contacts", "create", "--client-id", "7", "--name", "Pat Rivera", "--email", "pat@dental.example"]
+        self.assertIn("invalid contact_email", self.error([*args, "--apply"]))
+        self.assertEqual(self.methods(), ["GET"])
 
     def test_create_contact_warns_when_not_visible(self):
         self.post_response = wire_answer([{"insert_id": 31}])

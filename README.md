@@ -60,7 +60,9 @@ Things to know:
 - **People** (`--person`, `--add-person`) link the contacts a ticket is about. ITFlow never emails them. Since 26.12.13, API-created tickets get no contact by default.
 - **Time** is checked client-side because ITFlow silently stores a bad value as zero. The API can't set when the work happened, so ITFlow assumes it ended when the note was created. Log time during business hours if you use an after-hours rate.
 - **Previews** show the target ticket and the current values. They're a snapshot; changes made in ITFlow after the preview aren't detected.
-- **Uncertain writes** (timeout, 5xx, bad acknowledgement) say `The write may have succeeded. Check ITFlow before retrying.` The CLI never retries.
+- **Transient reads** retry once after a short delay for timeouts, connection failures, interrupted responses, or HTTP 500, 502, 503, and 504. Malformed read results return a JSON error.
+- **Uncertain writes** (timeout, 5xx, bad acknowledgement) say `The write may have succeeded. Check ITFlow before retrying.` Writes are sent only once.
+- **Contact IDs** use a targeted ITFlow read. Name and email lookups still use the client contact directory to preserve matching behavior.
 - `--brief` cuts details and notes to 500 characters of plain text. Writes always send full text, HTML-escaped. `--details-file -` and `--text-file -` read stdin.
 - Ticket tasks aren't supported yet.
 

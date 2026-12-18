@@ -11,6 +11,7 @@ import html
 import http.client
 import json
 import re
+import time
 import tomllib
 import urllib.error
 import urllib.parse
@@ -28,6 +29,10 @@ class VaultFlowError(Exception):
 
 WRITE_WARNING = "The write may have succeeded. Check ITFlow before retrying."
 TRANSPORT_ERRORS = (OSError, http.client.HTTPException)
+RETRYABLE_READ_ERRORS = (TimeoutError, ConnectionError, http.client.IncompleteRead)
+RETRYABLE_READ_STATUS = frozenset({500, 502, 503, 504})
+READ_RETRY_DELAY = 0.2
+EMPTY_READ_MESSAGE = "No resource (for this client and company) with the specified parameter(s)."
 
 
 @dataclass(frozen=True)
@@ -93,7 +98,19 @@ GET_FIELDS = {
     "tickets/read.php": frozenset({"ticket_id", "client_id", "limit", "offset"}),
     "ticket_replies/read.php": frozenset({"ticket_id", "client_id", "type", "limit", "offset"}),
     # Contact reads are always one client's list; see safe_contact().
-    "contacts/read.php": frozenset({"client_id", "limit", "offset"}),
+    "contacts/read.php": frozenset({"client_id", "contact_id", "limit", "offset"}),
+}
+READ_ID_FIELDS = {
+    "tickets/read.php": ("ticket_id", "ticket_client_id", "ticket_status"),
+    "ticket_replies/read.php": ("ticket_reply_id",),
+    "clients/read.php": ("client_id",),
+    "contacts/read.php": ("contact_id", "contact_client_id"),
+}
+READ_TEXT_FIELDS = {
+    "tickets/read.php": "ticket_subject",
+    "ticket_replies/read.php": "ticket_reply_type",
+    "clients/read.php": "client_name",
+    "contacts/read.php": "contact_name",
 }
 POST_FIELDS = {
     # No rate, net terms, tax, currency, or notes: rate/terms also create a billing contract.
@@ -134,6 +151,37 @@ def positive_count(value: Any) -> bool:
     return isinstance(value, str) and value.isdigit() and int(value) > 0
 
 
+def _is_response_id(value: Any, *, allow_zero: bool = False) -> bool:
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value):
+        value = int(value)
+    return type(value) is int and value >= (0 if allow_zero else 1)
+
+
+def _validate_read_rows(endpoint: str, answer: dict[str, Any], params: dict[str, Any]) -> None:
+    rows = answer["data"]
+    if "count" in answer:
+        count = answer["count"]
+        if not _is_response_id(count, allow_zero=True) or int(count) != len(rows):
+            raise VaultFlowError(f"ITFlow returned an invalid row count for {endpoint}")
+    for row in rows:
+        if not isinstance(row, dict):
+            raise VaultFlowError(f"ITFlow returned an invalid row for {endpoint}")
+        id_fields = READ_ID_FIELDS[endpoint]
+        for field in id_fields:
+            if not _is_response_id(row.get(field), allow_zero=field in {"ticket_client_id", "contact_client_id"}):
+                raise VaultFlowError(f"ITFlow returned an invalid {field} for {endpoint}")
+        text_field = READ_TEXT_FIELDS[endpoint]
+        if not isinstance(row.get(text_field), str):
+            raise VaultFlowError(f"ITFlow returned an invalid {text_field} for {endpoint}")
+        if endpoint == "contacts/read.php" and row.get("contact_email") is not None and not isinstance(row["contact_email"], str):
+            raise VaultFlowError(f"ITFlow returned an invalid contact_email for {endpoint}")
+        for field in id_fields:
+            if field in params and int(row[field]) != int(params[field]):
+                raise VaultFlowError(f"ITFlow returned a row with an unexpected {field} for {endpoint}")
+        if endpoint == "tickets/read.php" and "client_id" in params and int(row["ticket_client_id"]) != int(params["client_id"]):
+            raise VaultFlowError("ITFlow returned a ticket outside the requested client")
+
+
 def plain_text(value: Any, limit: int = BRIEF_TEXT_LIMIT) -> Any:
     """Reduce ITFlow's HTML to short plain text for agent-friendly output."""
     if not isinstance(value, str):
@@ -150,20 +198,44 @@ class ITFlowAPI:
         self.config = config
         self.opener = opener or urllib.request.build_opener(_NoRedirect())
 
+    def _read_once(self, request: urllib.request.Request) -> bytes:
+        with self.opener.open(request, timeout=20) as response:
+            return response.read(2_000_001)
+
+    def _read_body(self, request: urllib.request.Request) -> bytes:
+        if request.get_method() != "GET":
+            return self._read_once(request)
+        try:
+            return self._read_once(request)
+        except urllib.error.HTTPError as exc:
+            if exc.code not in RETRYABLE_READ_STATUS:
+                raise
+            exc.close()
+        except TRANSPORT_ERRORS as exc:
+            if not isinstance(getattr(exc, "reason", exc), RETRYABLE_READ_ERRORS):
+                raise
+        time.sleep(READ_RETRY_DELAY)
+        return self._read_once(request)
+
     def request(self, method: str, endpoint: str, *, params=None, payload=None) -> dict[str, Any]:
         if method == "GET":
             if endpoint not in GET_ENDPOINTS or payload is not None or (params and set(params) - GET_FIELDS[endpoint]):
                 raise VaultFlowError("Endpoint or method is outside Vault-Flow's ticket-only allowlist")
-            if endpoint == "tickets/read.php" and (not params or not ({"ticket_id", "client_id"} & set(params))):
-                raise VaultFlowError("Ticket read requires a ticket or client ID")
+            if endpoint == "tickets/read.php":
+                selectors = {"ticket_id", "client_id"} & (params or {}).keys()
+                if not selectors or any(not _is_response_id(params[field], allow_zero=field == "client_id") for field in selectors):
+                    raise VaultFlowError("Ticket read requires a valid ticket or client ID")
             if endpoint == "ticket_replies/read.php" and (not params or params.get("type") != "Internal"):
                 raise VaultFlowError("Only internal ticket notes may be read")
             if endpoint == "ticket_replies/read.php" and "ticket_id" not in params:
                 raise VaultFlowError("Internal note read requires a ticket ID")
             if endpoint == "clients/read.php" and (not params or not ({"client_name", "limit"} & set(params))):
                 raise VaultFlowError("Client read requires a name or a page size")
-            if endpoint == "contacts/read.php" and (not params or type(params.get("client_id")) is not int or params["client_id"] < 1):
-                raise VaultFlowError("Contact read requires one client ID")
+            if endpoint == "contacts/read.php":
+                if not params or type(params.get("client_id")) is not int or params["client_id"] < 1:
+                    raise VaultFlowError("Contact read requires one client ID")
+                if "contact_id" in params and (type(params["contact_id"]) is not int or params["contact_id"] < 1):
+                    raise VaultFlowError("Contact read requires a positive contact ID")
         elif method == "POST":
             allowed = POST_FIELDS.get(endpoint)
             if allowed is None or params is not None or not isinstance(payload, dict) or set(payload) - allowed:
@@ -203,10 +275,7 @@ class ITFlowAPI:
         )
         write_warning = f". {WRITE_WARNING}" if method == "POST" else ""
         try:
-            with self.opener.open(request, timeout=20) as response:
-                raw = response.read(2_000_001)
-        except VaultFlowError:
-            raise
+            raw = self._read_body(request)
         except urllib.error.HTTPError as exc:
             if 300 <= exc.code < 400:
                 raise VaultFlowError("ITFlow redirected the API request; check base_url") from exc
@@ -248,11 +317,11 @@ class ITFlowAPI:
         if not isinstance(answer, dict):
             raise VaultFlowError("ITFlow returned an invalid response" + write_warning)
         success = answer.get("success")
-        if method == "POST" and success not in ("True", "False"):
+        if success not in ("True", "False"):
             raise VaultFlowError("ITFlow returned an invalid success flag" + write_warning)
         if success != "True":
             message = str(answer.get("message") or "request failed").replace(self.config.api_key, "[redacted]")
-            if method == "GET" and "No resource" in message:
+            if method == "GET" and message == EMPTY_READ_MESSAGE and answer.get("data") in (None, []):
                 return {"data": []}
             raise VaultFlowError(f"ITFlow API rejected request: {message}")
         if not isinstance(answer.get("data"), list):
@@ -264,6 +333,8 @@ class ITFlowAPI:
                     f"ITFlow acknowledged the write but returned an invalid result. {WRITE_WARNING}"
                 )
             raise VaultFlowError("ITFlow response is missing data list")
+        if method == "GET":
+            _validate_read_rows(endpoint, answer, params or {})
         return answer
 
 
@@ -319,7 +390,7 @@ def safe_ticket(row: dict[str, Any]) -> dict[str, Any]:
     )
     out = {key: row.get(key) for key in keys if key in row}
     if isinstance(row.get("ticket_people"), list):
-        out["ticket_people"] = sorted({int(i) for i in row["ticket_people"] if str(i).isdigit() and int(i) > 0})
+        out["ticket_people"] = sorted({int(i) for i in row["ticket_people"] if _is_response_id(i)})
     out["reference"] = str(row.get("ticket_prefix") or "") + str(row.get("ticket_number") or "")
     return out
 
@@ -489,12 +560,27 @@ class TicketService:
     def contact_list(self, client_id: int, *, include_archived: bool = False) -> list[dict[str, Any]]:
         return [c for c in self.contacts(client_id) if include_archived or not c["archived"]]
 
+    def _contact_by_id(self, client_id: int, contact_id: int) -> dict[str, Any] | None:
+        client_id = positive_id(client_id, "client_id")
+        if client_id in self._contacts:
+            return next((c for c in self._contacts[client_id] if c["contact_id"] == contact_id), None)
+        rows = self.api.request(
+            "GET", "contacts/read.php", params={"client_id": client_id, "contact_id": contact_id},
+        )["data"]
+        if len(rows) > 1:
+            raise VaultFlowError("ITFlow returned multiple rows for one contact ID")
+        contact = safe_contact(rows[0]) if rows else None
+        if contact and contact["client_id"] == client_id:
+            return contact
+        return None
+
     def find_contacts(self, client_id: int, query: str) -> list[dict[str, Any]]:
         """By contact ID, by email (exact), else exact name, then every name containing all the words given."""
         query = required_text(query, "contact", 255)
+        if query.isdecimal():
+            contact = self._contact_by_id(client_id, int(query)) if _is_response_id(query) else None
+            return [contact] if contact else []
         contacts = self.contacts(client_id)
-        if query.isdigit():
-            return [c for c in contacts if c["contact_id"] == int(query)]
         if "@" in query:
             return [c for c in contacts if (c["contact_email"] or "").casefold() == query.casefold()]
         exact = [c for c in contacts if c["contact_name"].casefold() == query.casefold()]
@@ -550,7 +636,7 @@ class TicketService:
         self._contacts.pop(client_id, None)
         result: dict[str, Any] = {"created": {"contact_id": contact_id, "contact_name": name, "client_id": client_id}}
         try:
-            visible = any(c["contact_id"] == contact_id for c in self.contacts(client_id))
+            visible = self._contact_by_id(client_id, contact_id) is not None
         except VaultFlowError:
             visible = False
         if not visible:
