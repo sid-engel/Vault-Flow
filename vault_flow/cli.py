@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from .core import Config, ITFlowAPI, TicketService, VaultFlowError, plain_text
+from .core import STATUS_CACHE_FILE, Config, ITFlowAPI, StatusCache, TicketService, VaultFlowError, plain_text
 
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config.toml"
@@ -107,6 +107,11 @@ def parser() -> argparse.ArgumentParser:
     update.add_argument("--apply", action="store_true")
     update.add_argument("--preview-token", metavar="TOKEN", help="Token from the approved preview; required with --apply")
 
+    statuses = sub.add_parser("statuses", help="Ticket statuses ITFlow has (found from tickets; ITFlow has no status list)")
+    status_sub = statuses.add_subparsers(dest="command", required=True)
+    status_list = status_sub.add_parser("list", help="Scan visible tickets for their statuses and show every known status")
+    status_list.add_argument("--cached", action="store_true", help="Show built-in and remembered statuses without scanning")
+
     notes = sub.add_parser("notes", help="Internal ticket notes only")
     note_sub = notes.add_subparsers(dest="command", required=True)
     note_list = note_sub.add_parser("list", help="List internal notes on a ticket")
@@ -115,7 +120,9 @@ def parser() -> argparse.ArgumentParser:
     add = note_sub.add_parser("add", help="Add an internal note, optionally moving ticket status")
     add.add_argument("ticket_id", type=int)
     _text_selector(add, "text")
-    add.add_argument("--status", choices=["open", "on-hold", "resolved"], help="Status to set with this note")
+    add.add_argument("--status", metavar="STATUS",
+                     help="Status to set with this note: open, on-hold, resolved, or any status name or ID from statuses list "
+                          "(not New or Closed)")
     add.add_argument("--time", metavar="H:MM", help="Time worked to record on this note, e.g. 0:45 or 1:30")
     add.add_argument("--apply", action="store_true")
     add.add_argument("--preview-token", metavar="TOKEN", help="Token from the approved preview; required with --apply")
@@ -190,6 +197,8 @@ def execute(args, service: TicketService):
                 add_people=args.add_person, remove_people=args.remove_person, clear_people=args.clear_people,
                 apply=args.apply, preview_token=args.preview_token,
             )
+    if args.area == "statuses":
+        return service.status_list(refresh=not args.cached)
     if args.area == "notes":
         if args.command == "list":
             notes = service.notes(args.ticket_id)
@@ -207,7 +216,8 @@ def main(argv=None, service: TicketService | None = None) -> int:
     try:
         if service is None:
             config = Config.load(args.config)
-            service = TicketService(ITFlowAPI(config), clients=config.clients)
+            cache = StatusCache(config, args.config.resolve().parent / STATUS_CACHE_FILE)
+            service = TicketService(ITFlowAPI(config), clients=config.clients, status_cache=cache)
         result = execute(args, service)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 3 if "blocked" in result else 0

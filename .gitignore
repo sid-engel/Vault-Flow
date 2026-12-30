@@ -5,6 +5,8 @@
 *.pem
 config.local.*
 /config.toml
+/status_cache.json
+.status_cache.*
 *.sqlite
 *.db
 *.log

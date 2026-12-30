@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from vault_flow.cli import main
-from vault_flow.core import READ_RETRY_DELAY, WRITE_WARNING, Config, ITFlowAPI, TicketService, VaultFlowError, plain_text
+from vault_flow.core import READ_RETRY_DELAY, WRITE_WARNING, Config, ITFlowAPI, StatusCache, TicketService, VaultFlowError, plain_text
 
 
 def ticket(ticket_id, subject, status="2", client_id="7"):
@@ -96,6 +96,7 @@ class WireTestCase(unittest.TestCase):
         self.rows = [self.ticket]
         self.read_failure = None
         self.post_response = None
+        self.status_names = {2: "Open", 3: "On Hold", 4: "Resolved"}
         self.opener = FakeOpener(self.response_for)
         self.api = ITFlowAPI(self.config, self.opener)
         self.service = TicketService(self.api, clients=self.config.clients)
@@ -112,6 +113,12 @@ class WireTestCase(unittest.TestCase):
                 return self.post_response
             if parsed.path.endswith("/tickets/update.php"):
                 return b'{"success":"True","count":1}'
+            sent = json.loads(request.data)
+            if parsed.path.endswith("/ticket_replies/create.php") and "ticket_status" in sent:
+                # Like ITFlow: a note's status change shows on the next ticket read.
+                self.ticket["ticket_status"] = str(sent["ticket_status"])
+                if "ticket_status_name" in self.ticket:
+                    self.ticket["ticket_status_name"] = self.status_names.get(sent["ticket_status"])
             return wire_answer([{"insert_id": 12}])
         if self.read_failure is not None:
             if isinstance(self.read_failure, urllib.error.HTTPError):
@@ -205,14 +212,16 @@ class HardeningTests(WireTestCase):
         self.assertEqual(self.methods(), ["GET"])
         self.opener.requests.clear()
         self.assertEqual(self.success([*args, "--apply", "--preview-token", preview["preview_token"]])["added"]["time_worked"], "02:15:00")
-        self.assertEqual(json.loads(self.opener.requests[-1].data)["ticket_reply_time_worked"], "02:15:00")
+        posted = [r for r in self.opener.requests if r.get_method() == "POST"]
+        self.assertEqual(json.loads(posted[-1].data)["ticket_reply_time_worked"], "02:15:00")
 
     def test_note_preview_preserves_existing_keys_and_shows_target(self):
         preview = self.success(NOTE)["preview"]
         self.assertRegex(preview.pop("preview_token"), r"^[0-9a-f]{64}$")
         self.assertEqual(preview, {
             "action": "add_internal_note", "ticket_id": 1042, "client_id": "7",
-            "note": "Checked", "status": "resolved",
+            "note": "Checked", "status": "resolved", "status_id": 4, "status_name": "Resolved",
+            "current_status": {"id": 2, "name": None},
             "target": {"reference": "TKT-1042", "subject": "Printer offline"},
         })
         self.assertEqual(self.methods(), ["GET"])
@@ -220,17 +229,21 @@ class HardeningTests(WireTestCase):
     def test_apply_preserves_update_and_note_payloads_and_results(self):
         cases = [
             (UPDATE, {"updated": {"ticket_id": 1042, "reference": "TKT-1042"}},
-             {"ticket_subject": "Printer repaired", "ticket_priority": "High"}),
-            (NOTE, {"added": {"ticket_id": 1042, "note_id": 12, "status": "resolved"}},
-             {"ticket_reply": "<p>Checked</p>", "ticket_reply_type": "Internal", "ticket_status": 4}),
+             {"ticket_subject": "Printer repaired", "ticket_priority": "High"}, ["GET", "POST"]),
+            # A status change is read back once after the write.
+            (NOTE, {"added": {"ticket_id": 1042, "note_id": 12, "status": "resolved", "status_id": 4,
+                              "status_name": "Resolved", "ticket_status": {"id": 4, "name": "Resolved"}}},
+             {"ticket_reply": "<p>Checked</p>", "ticket_reply_type": "Internal", "ticket_status": 4}, ["GET", "POST", "GET"]),
         ]
-        for args, result, fields in cases:
+        self.ticket["ticket_status_name"] = "Open"
+        for args, result, fields, methods in cases:
             with self.subTest(command=args[:2]):
                 approved = self.approved_args(args)
                 self.opener.requests.clear()
                 self.assertEqual(self.success(approved), result)
-                self.assertEqual(self.methods(), ["GET", "POST"])
-                self.assertEqual(json.loads(self.opener.requests[-1].data), {
+                self.assertEqual(self.methods(), methods)
+                posted = [r for r in self.opener.requests if r.get_method() == "POST"]
+                self.assertEqual(json.loads(posted[-1].data), {
                     "ticket_id": 1042, "client_id": "7", "api_key": self.config.api_key, **fields,
                 })
 
@@ -668,7 +681,7 @@ class VaultFlowTests(unittest.TestCase):
         args = (11, "Checked and fixed")
         preview = self.service.add_note(*args, status="resolved")["preview"]
         result = self.service.add_note(*args, status="resolved", apply=True, preview_token=preview["preview_token"])
-        sent = self.api.calls[-1][3]
+        sent = [call for call in self.api.calls if call[0] == "POST"][-1][3]
         self.assertEqual(sent["ticket_reply_type"], "Internal")
         self.assertEqual(sent["ticket_status"], 4)
         self.assertNotIn("ticket_reply_time_worked", sent)
@@ -1106,3 +1119,327 @@ class ContactAndPeopleTests(WireTestCase):
         del self.ticket["ticket_people"]
         self.assertIn("4.8.6", self.error(["tickets", "update", "1042", "--add-person", "sam"]))
         self.assertEqual(self.posted("tickets/update.php"), [])
+
+
+STATUS_NAMES = {1: "New", 2: "Open", 3: "On Hold", 4: "Resolved", 5: "Closed", 6: "Waiting Client", 7: "Waiting Vendor"}
+
+
+class StatusDiscoveryTests(WireTestCase):
+    """statuses list, --status by name or ID, the status cache, and the read-back after a status change."""
+
+    def setUp(self):
+        super().setUp()
+        self.ticket["ticket_status_name"] = "Open"
+        self.status_names = dict(STATUS_NAMES)
+        statuses = [2] * 120 + [6] * 3 + [4] * 90 + [7]
+        self.rows = [self.ticket] + [
+            {**ticket(2000 + i, f"Secret subject {i}", status=str(s)), "ticket_details": "secret details"}
+            for i, s in enumerate(statuses)
+        ]
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.cache_path = Path(self.directory.name) / "status_cache.json"
+        self.use_cache_file()
+
+    def use_cache_file(self):
+        self.service = TicketService(self.api, clients=self.config.clients,
+                                     status_cache=StatusCache(self.config, self.cache_path))
+
+    def response_for(self, request):
+        parsed = urlsplit(request.full_url)
+        query = parse_qs(parsed.query)
+        if request.get_method() == "GET" and parsed.path.endswith("/tickets/read.php") and "ticket_id" in query:
+            if self.read_failure is not None:
+                return super().response_for(request)
+            rows = [row for row in self.rows if row["ticket_id"] == query["ticket_id"][0]]
+            rows = [{**row, "ticket_status_name": self.status_names.get(int(row["ticket_status"]))} for row in rows]
+            if rows and rows[0] is not None and rows[0]["ticket_id"] == self.ticket["ticket_id"]:
+                self.ticket["ticket_status_name"] = rows[0]["ticket_status_name"]
+            return wire_answer(rows) if rows else EMPTY_WIRE_ANSWER
+        return super().response_for(request)
+
+    def reads(self):
+        return [parse_qs(urlsplit(r.full_url).query) for r in self.opener.requests if r.get_method() == "GET"]
+
+    def test_scan_counts_every_status_and_reads_one_ticket_per_status(self):
+        result = self.success(["statuses", "list"])
+        live = {s["status_id"]: s for s in result["statuses"] if s["source"] == "live"}
+        self.assertEqual({i: (s["status_name"], s["tickets"]) for i, s in live.items()},
+                         {2: ("Open", 121), 4: ("Resolved", 90), 6: ("Waiting Client", 3), 7: ("Waiting Vendor", 1)})
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["tickets_scanned"], 215)
+        by_id = {s["status_id"]: s for s in result["statuses"]}
+        self.assertFalse(by_id[1]["settable"])
+        self.assertFalse(by_id[5]["settable"])
+        self.assertEqual((by_id[1]["source"], by_id[1]["tickets"]), ("built-in", 0))
+        self.assertTrue(by_id[6]["settable"])
+        single = [q for q in self.reads() if "ticket_id" in q]
+        self.assertEqual(len(single), 4)
+        pages = [q for q in self.reads() if "ticket_id" not in q]
+        self.assertTrue(all(set(q) == {"limit", "offset"} for q in pages))
+        text = json.dumps(result)
+        self.assertNotIn("Secret subject", text)
+        self.assertNotIn("secret details", text)
+        self.assertEqual(self.methods(), ["GET"] * len(self.opener.requests))
+
+    def test_cache_keeps_a_status_after_no_ticket_is_in_it(self):
+        self.success(["statuses", "list"])
+        self.assertEqual(oct(self.cache_path.stat().st_mode & 0o777), "0o600")
+        cached = json.loads(self.cache_path.read_text())["instances"][self.config.base_url]["statuses"]
+        self.assertEqual({k: v["name"] for k, v in cached.items()}, {"6": "Waiting Client", "7": "Waiting Vendor"})
+        self.assertNotIn("Secret", self.cache_path.read_text())
+        self.rows = [row for row in self.rows if row["ticket_status"] != "6"]
+        self.use_cache_file()
+        by_id = {s["status_id"]: s for s in self.success(["statuses", "list"])["statuses"]}
+        self.assertEqual((by_id[6]["status_name"], by_id[6]["source"], by_id[6]["tickets"]), ("Waiting Client", "cached", 0))
+        self.opener.requests.clear()
+        offline = self.success(["statuses", "list", "--cached"])
+        self.assertEqual(self.opener.requests, [])
+        self.assertIn(6, {s["status_id"] for s in offline["statuses"]})
+
+    def test_status_by_name_or_id_previews_then_applies_and_reads_back(self):
+        self.success(["statuses", "list"])
+        for value in ("waiting client", "  Waiting   Client ", "6"):
+            with self.subTest(value=value):
+                self.ticket["ticket_status"] = "2"
+                self.use_cache_file()
+                args = ["notes", "add", "1042", "--text", "Asked Tanya", "--status", value]
+                preview = self.success(args)["preview"]
+                self.assertEqual((preview["status_id"], preview["status_name"], preview["status"]), (6, "Waiting Client", value))
+                self.opener.requests.clear()
+                self.use_cache_file()
+                result = self.success([*args, "--apply", "--preview-token", preview["preview_token"]])
+                self.assertEqual(result["added"]["ticket_status"], {"id": 6, "name": "Waiting Client"})
+                self.assertNotIn("warning", result)
+                self.assertEqual(self.methods(), ["GET", "POST", "GET"])
+                self.assertFalse(any("ticket_id" not in q for q in self.reads()))
+                self.assertEqual(json.loads(self.posted_requests()[-1].data)["ticket_status"], 6)
+
+    def posted_requests(self):
+        return [r for r in self.opener.requests if r.get_method() == "POST"]
+
+    def test_preview_scans_once_on_a_miss_but_apply_never_scans(self):
+        preview = self.success(["notes", "add", "1042", "--text", "x", "--status", "Waiting Vendor"])["preview"]
+        self.assertEqual(preview["status_id"], 7)
+        self.assertTrue(any("ticket_id" not in q for q in self.reads()))
+        self.cache_path.unlink()
+        self.use_cache_file()
+        self.opener.requests.clear()
+        error = self.error(["notes", "add", "1042", "--text", "x", "--status", "Waiting Vendor",
+                            "--apply", "--preview-token", preview["preview_token"]])
+        self.assertIn("Unknown status", error)
+        self.assertIn("statuses list", error)
+        self.assertEqual(self.methods(), ["GET"])
+        self.assertEqual(self.posted_requests(), [])
+
+    def test_unknown_ambiguous_and_unsettable_statuses_are_refused_before_any_write(self):
+        self.success(["statuses", "list"])
+        cases = {"Nope": "Unknown status", "99": "Unknown status", "New": "can't set", "closed": "can't set",
+                 "1": "can't set", "5": "can't set"}
+        for value, message in cases.items():
+            with self.subTest(value=value):
+                self.assertIn(message, self.error(["notes", "add", "1042", "--text", "x", "--status", value]))
+        self.assertIn("Waiting Client (6)", self.error(["notes", "add", "1042", "--text", "x", "--status", "Nope"]))
+        self.service.status_cache.learn(8, "open")
+        self.assertIn("more than one status", self.error(["notes", "add", "1042", "--text", "x", "--status", "Open"]))
+        # The original lowercase aliases still map straight to 2, 3 and 4.
+        self.assertEqual(self.success(["notes", "add", "1042", "--text", "x", "--status", "open"])["preview"]["status_id"], 2)
+        self.assertEqual(self.posted_requests(), [])
+
+    def test_token_breaks_when_a_name_moves_to_another_id_or_is_renamed(self):
+        self.success(["statuses", "list"])
+        args = ["notes", "add", "1042", "--text", "x", "--status", "Waiting Client"]
+        token = self.success(args)["preview"]["preview_token"]
+        # Same name under a second ID: ambiguous, refused before any write.
+        self.service.status_cache.learn(9, "Waiting Client")
+        self.assertIn("more than one status", self.error([*args, "--apply", "--preview-token", token]))
+        # The name now means a different ID: the token no longer matches.
+        del self.service.status_cache.statuses[6]
+        self.assertIn("differs from the approved preview", self.error([*args, "--apply", "--preview-token", token]))
+        self.service.status_cache.learn(6, "Waiting Client")
+        token = self.success(["notes", "add", "1042", "--text", "x", "--status", "6"])["preview"]["preview_token"]
+        self.service.status_cache.learn(6, "Waiting On Client")
+        self.assertIn("differs from the approved preview",
+                      self.error(["notes", "add", "1042", "--text", "x", "--status", "6", "--apply", "--preview-token", token]))
+        self.assertEqual(self.posted_requests(), [])
+
+    def test_read_back_mismatch_or_failure_warns_and_never_posts_twice(self):
+        self.success(["statuses", "list"])
+        args = ["notes", "add", "1042", "--text", "x", "--status", "Waiting Client"]
+        approved = self.approved_args(args)
+        self.post_response = wire_answer([{"insert_id": 12}])  # Server ignores the status change.
+        result = self.success(approved)
+        self.assertEqual(result["added"]["ticket_status"]["id"], 2)
+        self.assertIn("do not retry", result["warning"])
+        self.assertEqual(len(self.posted_requests()), 1)
+
+        self.ticket["ticket_status"] = "2"
+        approved = self.approved_args(args)
+        self.opener.requests.clear()
+        self.post_response = None
+        original = self.response_for
+
+        def fail_after_post(request):
+            if self.posted_requests() and request.get_method() == "GET":
+                raise self.http_error(404)
+            return original(request)
+        self.opener.response = fail_after_post
+        result = self.success(approved)
+        self.assertIn("Note 12 was added; do not retry", result["warning"])
+        self.assertEqual(len(self.posted_requests()), 1)
+
+    def test_server_refusal_of_an_inactive_status_is_a_clean_error(self):
+        self.success(["statuses", "list"])
+        approved = self.approved_args(["notes", "add", "1042", "--text", "x", "--status", "Waiting Vendor"])
+        self.post_response = b'{"success":"False","message":"ticket_status must be the id of an active status a reply may set - not New or Closed"}'
+        error = self.error(approved)
+        self.assertIn("active status", error)
+        self.assertNotIn("may have succeeded", error)
+
+    def test_post_guard_takes_only_real_settable_ids(self):
+        base = {"ticket_id": 1042, "client_id": 7, "ticket_reply": "<p>x</p>", "ticket_reply_type": "Internal"}
+        self.api.request("POST", "ticket_replies/create.php", payload={**base, "ticket_status": 6})
+        for bad in (1, 5, 0, -1, True, "6", 6.0, None):
+            with self.subTest(status=bad), self.assertRaises(VaultFlowError):
+                self.api.request("POST", "ticket_replies/create.php", payload={**base, "ticket_status": bad})
+        self.assertEqual(len(self.posted_requests()), 1)
+
+    def test_selector_free_ticket_read_is_only_a_bounded_page(self):
+        for params in ({"limit": 5}, {"offset": 0}, {"limit": 5, "offset": 0, "type": "x"}, {"limit": 0, "offset": 0},
+                       {"limit": 101, "offset": 0}, {"limit": True, "offset": 0}, {"limit": 5, "offset": -1},
+                       {"limit": "5", "offset": 0}, {}, None):
+            with self.subTest(params=params), self.assertRaises(VaultFlowError):
+                self.api.request("GET", "tickets/read.php", params=params)
+        self.assertEqual(self.opener.requests, [])
+        self.api.request("GET", "tickets/read.php", params={"limit": 5, "offset": 0})
+
+    def test_scan_cap_reports_incomplete_without_failing(self):
+        self.assertFalse(self.service.scan_statuses(max_records=150)["complete"])
+        self.assertTrue(self.service.scan_statuses(max_records=len(self.rows))["complete"])
+
+    def test_scan_refuses_repeated_ids_and_old_servers_without_status_names(self):
+        self.rows.insert(2, dict(self.rows[1]))
+        self.assertIn("changed during the status scan", self.error(["statuses", "list"]))
+        del self.rows[2]
+        original = self.response_for
+
+        def no_names(request):
+            answer = json.loads(original(request))
+            for row in answer.get("data") or []:
+                row.pop("ticket_status_name", None)
+            return json.dumps(answer).encode()
+        self.opener.response = no_names
+        self.assertIn("needs a newer ITFlow", self.error(["statuses", "list"]))
+
+    def test_scan_tries_another_ticket_when_the_sample_moved(self):
+        original = self.response_for
+
+        def moved(request):
+            query = parse_qs(urlsplit(request.full_url).query)
+            if query.get("ticket_id") == ["2120"]:  # First Waiting Client ticket, now Open.
+                return wire_answer([{**ticket(2120, "x", status="2"), "ticket_status_name": "Open"}])
+            return original(request)
+        self.opener.response = moved
+        live = {s["status_id"]: s for s in self.success(["statuses", "list"])["statuses"]}
+        self.assertEqual(live[6]["status_name"], "Waiting Client")
+        self.assertEqual(live[2]["status_name"], "Open")
+
+    def test_untrusted_names_are_cleaned_and_null_names_are_not_cached(self):
+        self.status_names[6] = "  Waiting\x07\n Client  "
+        self.status_names[7] = None
+        self.success(["statuses", "list"])
+        self.assertEqual(self.service.status_cache.statuses[6]["name"], "Waiting Client")
+        self.assertNotIn(7, self.service.status_cache.statuses)
+        self.assertEqual(self.service.known_statuses().get(7), None)
+
+    def test_ticket_show_teaches_the_cache(self):
+        self.ticket["ticket_status"] = "7"
+        self.success(["tickets", "show", "1042"])
+        self.assertEqual(StatusCache(self.config, self.cache_path).statuses[7]["name"], "Waiting Vendor")
+
+    def test_cache_ignores_tampering_other_instances_and_built_in_ids(self):
+        self.success(["statuses", "list"])
+        data = json.loads(self.cache_path.read_text())
+        data["instances"]["https://other.example.com"] = {"statuses": {"6": {"name": "Theirs", "last_seen": "2026-01-02"}}, "mac": "a" * 64}
+        data["instances"]["https://junk.example.com"] = {"statuses": {"6": {"name": "Secret subject", "last_seen": "x", "extra": 1}}, "mac": "0"}
+        self.cache_path.write_text(json.dumps(data))
+        cache = StatusCache(self.config, self.cache_path)
+        self.assertEqual(cache.statuses[6]["name"], "Waiting Client")
+        cache.learn(8, "Waiting Parts")
+        cache.save()
+        saved = json.loads(self.cache_path.read_text())["instances"]
+        self.assertIn("https://other.example.com", saved)
+        self.assertNotIn("https://junk.example.com", saved)
+
+        data = json.loads(self.cache_path.read_text())
+        data["instances"][self.config.base_url]["statuses"]["6"]["name"] = "Open Sesame"
+        self.cache_path.write_text(json.dumps(data))
+        tampered = StatusCache(self.config, self.cache_path)
+        self.assertEqual(tampered.statuses, {})
+        self.assertIn("signature", tampered.warning)
+        other_key = StatusCache(Config(self.config.base_url, "different-key"), self.cache_path)
+        self.assertEqual(other_key.statuses, {})
+
+        self.cache_path.write_text("{not json")
+        broken = StatusCache(self.config, self.cache_path)
+        self.assertEqual(broken.statuses, {})
+        self.assertIn("ignored", broken.warning)
+
+        cache = StatusCache(self.config, None)
+        cache.learn(2, "Open")
+        cache.learn(5, "Closed")
+        self.assertEqual(cache.statuses, {})
+        cache.learn(6, "Waiting Client")
+        cache.learn(9, "waiting client")
+        self.assertEqual(sorted(cache.statuses), [6, 9])  # Both kept; the shared name is ambiguous.
+
+    def test_two_statuses_with_one_name_stay_ambiguous(self):
+        self.status_names[7] = "Waiting Client"
+        listed = self.success(["statuses", "list"])["statuses"]
+        self.assertEqual([s["status_id"] for s in listed if s["status_name"] == "Waiting Client"], [6, 7])
+        self.assertIn("more than one status", self.error(["notes", "add", "1042", "--text", "x", "--status", "Waiting Client"]))
+        self.assertEqual(self.success(["notes", "add", "1042", "--text", "x", "--status", "7"])["preview"]["status_id"], 7)
+
+    def test_read_back_warns_when_the_status_name_changed(self):
+        self.success(["statuses", "list"])
+        approved = self.approved_args(["notes", "add", "1042", "--text", "x", "--status", "Waiting Client"])
+        self.status_names[6] = "Waiting On Client"
+        self.opener.requests.clear()
+        result = self.success(approved)
+        self.assertIn("Note 12 was added; do not retry", result["warning"])
+        self.assertEqual(len(self.posted_requests()), 1)
+
+    def test_selector_free_read_offset_is_bounded_by_the_scan_cap(self):
+        self.api.request("GET", "tickets/read.php", params={"limit": 1, "offset": 10_000})
+        with self.assertRaises(VaultFlowError):
+            self.api.request("GET", "tickets/read.php", params={"limit": 1, "offset": 10_001})
+
+    def test_malformed_entry_for_this_instance_is_ignored_with_a_warning(self):
+        for mine in (None, {"statuses": {}, "mac": "0"}, {"statuses": {"2": {"name": "Open", "last_seen": "2026-01-02"}}, "mac": "a" * 64}):
+            with self.subTest(entry=mine):
+                self.cache_path.write_text(json.dumps({"version": 1, "instances": {self.config.base_url: mine}}))
+                cache = StatusCache(self.config, self.cache_path)
+                self.assertEqual(cache.statuses, {})
+                self.assertIn("ignored", cache.warning)
+        self.cache_path.write_text(json.dumps({"version": 1, "instances": {"https://other.example.com": {"statuses": {}, "mac": "a" * 64}}}))
+        foreign_only = StatusCache(self.config, self.cache_path)
+        self.assertEqual(foreign_only.statuses, {})
+        self.assertIn("no entry for this ITFlow instance", foreign_only.warning)
+        foreign_only.learn(6, "Waiting Client")
+        foreign_only.save()
+        self.assertIn("https://other.example.com", json.loads(self.cache_path.read_text())["instances"])
+        self.assertIsNone(StatusCache(self.config, self.cache_path).warning)
+        data = json.loads(self.cache_path.read_text())
+        data["instances"]["https://junk.example.com"] = {"statuses": {}, "mac": "0"}
+        self.cache_path.write_text(json.dumps(data))
+        self.assertIn("dropped 1 malformed", StatusCache(self.config, self.cache_path).warning)
+
+    def test_read_back_without_a_status_name_is_unconfirmed(self):
+        self.success(["statuses", "list"])
+        approved = self.approved_args(["notes", "add", "1042", "--text", "x", "--status", "Waiting Client"])
+        self.status_names[6] = None
+        self.opener.requests.clear()
+        result = self.success(approved)
+        self.assertIn("unconfirmed", result["warning"])
+        self.assertIn("Note 12 was added", result["warning"])
+        self.assertEqual(len(self.posted_requests()), 1)

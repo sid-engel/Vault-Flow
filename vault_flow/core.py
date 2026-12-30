@@ -11,7 +11,9 @@ import hmac
 import html
 import http.client
 import json
+import os
 import re
+import tempfile
 import time
 import tomllib
 import urllib.error
@@ -128,6 +130,15 @@ POST_FIELDS = {
 # ITFlow's fixed status IDs; custom statuses use other IDs and count as open.
 STATUS_RESOLVED = "4"
 STATUS_CLOSED = "5"
+BUILTIN_STATUSES = {1: "New", 2: "Open", 3: "On Hold", 4: "Resolved", 5: "Closed"}
+# A note may never move a ticket to New or Closed (ITFlow refuses both too; this also covers older servers).
+UNSETTABLE_STATUSES = frozenset({1, 5})
+# The original --status values, kept so existing callers and their output don't change.
+STATUS_ALIASES = {"open": 2, "on-hold": 3, "resolved": 4}
+STATUS_NAME_LIMIT = 100
+STATUS_SCAN_MAX = 10_000
+STATUS_SAMPLES = 3
+STATUS_CACHE_FILE = "status_cache.json"
 BRIEF_TEXT_LIMIT = 500
 MAX_NOTE_MINUTES = 24 * 60
 WIRE_TIME = re.compile(r"\d{2}:[0-5]\d:00")
@@ -149,6 +160,21 @@ def _is_response_id(value: Any, *, allow_zero: bool = False) -> bool:
     if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value):
         value = int(value)
     return type(value) is int and value >= (0 if allow_zero else 1)
+
+
+def _settable_status_id(value: Any) -> bool:
+    """A status ID a note may set: a real int (not bool or str), positive, not New or Closed."""
+    return type(value) is int and value >= 2 and value not in UNSETTABLE_STATUSES
+
+
+def clean_status_name(value: Any) -> str | None:
+    """ITFlow status names are untrusted text: one plain line, capped, or None when unusable."""
+    if not isinstance(value, str):
+        return None
+    text = " ".join("".join(ch for ch in value if ch.isprintable() or ch.isspace()).split())
+    if not text or len(text) > STATUS_NAME_LIMIT:
+        return None
+    return text
 
 
 def _validate_read_rows(endpoint: str, answer: dict[str, Any], params: dict[str, Any]) -> None:
@@ -217,7 +243,13 @@ class ITFlowAPI:
                 raise VaultFlowError("Endpoint or method is outside Vault-Flow's ticket-only allowlist")
             if endpoint == "tickets/read.php":
                 selectors = {"ticket_id", "client_id"} & (params or {}).keys()
-                if not selectors or any(not _is_response_id(params[field], allow_zero=field == "client_id") for field in selectors):
+                # The one selector-free ticket read: a bounded page for status discovery (TicketService.scan_statuses).
+                discovery = (
+                    params is not None and set(params) == {"limit", "offset"}
+                    and type(params["limit"]) is int and 1 <= params["limit"] <= 100
+                    and type(params["offset"]) is int and 0 <= params["offset"] <= STATUS_SCAN_MAX
+                )
+                if not discovery and (not selectors or any(not _is_response_id(params[field], allow_zero=field == "client_id") for field in selectors)):
                     raise VaultFlowError("Ticket read requires a valid ticket or client ID")
             if endpoint == "ticket_replies/read.php" and (not params or params.get("type") != "Internal"):
                 raise VaultFlowError("Only internal ticket notes may be read")
@@ -235,9 +267,10 @@ class ITFlowAPI:
             if allowed is None or params is not None or not isinstance(payload, dict) or set(payload) - allowed:
                 raise VaultFlowError("Endpoint or field is outside Vault-Flow's ticket-only allowlist")
             if endpoint == "ticket_replies/create.php" and (
-                payload.get("ticket_reply_type") != "Internal" or payload.get("ticket_status", 2) not in (2, 3, 4)
+                payload.get("ticket_reply_type") != "Internal"
+                or ("ticket_status" in payload and not _settable_status_id(payload["ticket_status"]))
             ):
-                raise VaultFlowError("Only internal notes and supported ticket statuses are allowed")
+                raise VaultFlowError("Only internal notes and settable ticket statuses (not New or Closed) are allowed")
             people = payload.get("ticket_people")
             if "ticket_people" in payload and (
                 not isinstance(people, list) or any(type(i) is not int or i < 1 for i in people) or len(set(people)) != len(people)
@@ -434,20 +467,130 @@ def _check_preview_flag(apply: bool, preview_token: str | None) -> None:
         raise VaultFlowError("--preview-token requires --apply")
 
 
+class StatusCache:
+    """Custom status names (IDs 6 and up) Vault-Flow has seen in ITFlow, kept between runs.
+
+    ITFlow has no status-list endpoint, so a status no ticket is in right now can only be
+    known from an earlier sighting. Entries are scoped to base_url and signed with the API
+    key: a hand-edited file, or one from another instance or key, is ignored. Built-in
+    statuses (1-5) come from code and are never stored. A cached ID only names a status;
+    ITFlow still refuses a note that sets an inactive one.
+    """
+
+    def __init__(self, config: Config, path: Path | None):
+        self.config = config
+        self.path = path
+        self.statuses: dict[int, dict[str, str]] = {}
+        self.warning: str | None = None
+        self._others: dict[str, Any] = {}
+        self._dirty = False
+        self._load()
+
+    def _mac(self, entries: dict[str, Any]) -> str:
+        message = json.dumps(["vault-flow-status-cache-v1", self.config.base_url, entries],
+                             sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hmac.digest(self.config.api_key.encode("utf-8"), message, "sha256").hex()
+
+    def _load(self) -> None:
+        if self.path is None or not self.path.exists():
+            return
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("instances"), dict):
+                raise ValueError("unknown format")
+            # Other instances' entries are kept on save (their signatures need their keys), but only if well formed.
+            foreign = {url: entry for url, entry in data["instances"].items() if url != self.config.base_url}
+            self._others = {url: entry for url, entry in foreign.items() if isinstance(url, str) and self._well_formed(entry)}
+            notes = []
+            if len(self._others) != len(foreign):
+                notes.append(f"dropped {len(foreign) - len(self._others)} malformed entry(ies) for other ITFlow instances")
+            if self.config.base_url not in data["instances"]:
+                # Kept for the other instances (Vault-Flow may serve more than one); nothing known for this one yet.
+                notes.append("no entry for this ITFlow instance yet; run statuses list to build it")
+                self.warning = "Status cache: " + "; ".join(notes)
+                return
+            if notes:
+                self.warning = "Status cache: " + "; ".join(notes)
+            mine = data["instances"][self.config.base_url]
+            if not self._well_formed(mine):
+                raise ValueError("invalid entry for this ITFlow instance")
+            if not hmac.compare_digest(mine["mac"], self._mac(mine["statuses"])):
+                raise ValueError("signature does not match this ITFlow instance and API key")
+            self.statuses = {int(key): {"name": e["name"], "last_seen": e["last_seen"]} for key, e in mine["statuses"].items()}
+        except (OSError, UnicodeError, ValueError, RecursionError, AttributeError) as exc:
+            self.statuses = {}
+            self.warning = f"Status cache ignored ({exc}); run statuses list to rebuild it"
+
+    @staticmethod
+    def _well_formed(entry: Any) -> bool:
+        """An instance entry: a signature string and custom-status IDs mapped to clean names and a date."""
+        if not isinstance(entry, dict) or set(entry) != {"statuses", "mac"} or not isinstance(entry["mac"], str):
+            return False
+        if not re.fullmatch(r"[0-9a-f]{64}", entry["mac"]) or not isinstance(entry["statuses"], dict):
+            return False
+        for key, status in entry["statuses"].items():
+            if not (isinstance(key, str) and re.fullmatch(r"[1-9][0-9]{0,9}", key) and int(key) not in BUILTIN_STATUSES):
+                return False
+            if not isinstance(status, dict) or set(status) != {"name", "last_seen"}:
+                return False
+            if clean_status_name(status["name"]) != status["name"]:
+                return False
+            if not isinstance(status["last_seen"], str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", status["last_seen"]):
+                return False
+        return True
+
+    def learn(self, status_id: int, name: str | None) -> None:
+        """Record a status seen on a ticket read. Live sightings replace older names."""
+        if status_id in BUILTIN_STATUSES or status_id < 1 or name is None:
+            return
+        # Two IDs may share a name (or one was deleted and recreated). Keep both: the name is then
+        # ambiguous and the caller must pick by ID, rather than Vault-Flow silently choosing one.
+        today = time.strftime("%Y-%m-%d")
+        if self.statuses.get(status_id) != {"name": name, "last_seen": today}:
+            self.statuses[status_id] = {"name": name, "last_seen": today}
+            self._dirty = True
+
+    def save(self) -> None:
+        """Best effort, atomic, owner-only. A failed save never blocks a ticket action."""
+        if self.path is None or not self._dirty:
+            return
+        entries = {str(i): e for i, e in sorted(self.statuses.items())}
+        data = {"version": 1, "instances": {**self._others, self.config.base_url: {"statuses": entries, "mac": self._mac(entries)}}}
+        temp = None
+        try:
+            fd, temp = tempfile.mkstemp(prefix=".status_cache.", dir=self.path.parent)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                os.fchmod(handle.fileno(), 0o600)
+                json.dump(data, handle, indent=2, sort_keys=True)
+            os.replace(temp, self.path)
+            temp = None
+            self._dirty = False
+        except OSError as exc:
+            self.warning = f"Could not save the status cache: {exc}"
+        finally:
+            if temp is not None:
+                try:
+                    os.unlink(temp)
+                except OSError:
+                    pass
+
+
 class TicketService:
-    def __init__(self, api: ITFlowAPI, clients: dict[str, int] | None = None):
+    def __init__(self, api: ITFlowAPI, clients: dict[str, int] | None = None, status_cache: StatusCache | None = None):
         self.api = api
         self.clients = clients or {}
         self._directory: list[dict[str, Any]] | None = None
         self._contacts: dict[int, list[dict[str, Any]]] = {}
+        self.status_cache = status_cache or StatusCache(api.config, None)
+        self._scanned = False
 
     def _preview_token(self, endpoint: str, ticket: dict[str, Any], payload: dict[str, Any],
-                       expected: str | None) -> str:
+                       expected: str | None, extra: dict[str, Any] | None = None) -> str:
         config = self.api.config
-        message = json.dumps(
-            ["vault-flow-preview-v1", config.base_url, endpoint, ticket, payload],
-            sort_keys=True, separators=(",", ":"),
-        ).encode("utf-8")
+        parts = ["vault-flow-preview-v1", config.base_url, endpoint, ticket, payload]
+        if extra is not None:
+            parts.append(extra)
+        message = json.dumps(parts, sort_keys=True, separators=(",", ":")).encode("utf-8")
         token = hmac.digest(config.api_key.encode("utf-8"), message, "sha256").hex()
         if expected is not None and not hmac.compare_digest(token, expected):
             raise VaultFlowError("The ticket or requested change differs from the approved preview. Run a fresh preview.")
@@ -666,7 +809,124 @@ class TicketService:
         rows = self.api.request("GET", "tickets/read.php", params={"ticket_id": ticket_id})["data"]
         if len(rows) != 1:
             raise VaultFlowError("Ticket was not found or is not visible to this API key")
-        return safe_ticket(rows[0])
+        ticket = safe_ticket(rows[0])
+        # Every single-ticket read also teaches the status cache its status name, at no extra cost.
+        self.status_cache.learn(int(ticket["ticket_status"]), clean_status_name(ticket.get("ticket_status_name")))
+        self.status_cache.save()
+        return ticket
+
+    def known_statuses(self) -> dict[int, str]:
+        return {**BUILTIN_STATUSES, **{i: e["name"] for i, e in self.status_cache.statuses.items()}}
+
+    def scan_statuses(self, max_records: int = STATUS_SCAN_MAX) -> dict[str, Any]:
+        """Find every status a visible ticket is in: one paged list read, then one ticket read per status for its name.
+
+        Read-only. Only counts leave this method, never ticket rows.
+        """
+        counts: dict[int, int] = {}
+        samples: dict[int, list[int]] = {}
+        scanned = offset = last_id = 0
+        complete = True
+        while True:
+            if scanned >= max_records:
+                # At the cap, probe for one more row to tell exactly full from incomplete.
+                complete = not self.api.request("GET", "tickets/read.php", params={"limit": 1, "offset": offset})["data"]
+                break
+            requested = min(100, max_records - scanned)
+            rows = self.api.request("GET", "tickets/read.php", params={"limit": requested, "offset": offset})["data"]
+            if len(rows) > requested:
+                raise VaultFlowError("ITFlow returned more tickets than requested during the status scan")
+            for row in rows:
+                ticket_id = int(row["ticket_id"])
+                if ticket_id <= last_id:
+                    raise VaultFlowError("The ticket list changed during the status scan (repeated or out-of-order IDs); run it again")
+                last_id = ticket_id
+                status_id = int(row["ticket_status"])
+                counts[status_id] = counts.get(status_id, 0) + 1
+                if len(samples.setdefault(status_id, [])) < STATUS_SAMPLES:
+                    samples[status_id].append(ticket_id)
+            scanned += len(rows)
+            offset += len(rows)
+            if len(rows) < requested:
+                break
+        live: dict[int, dict[str, Any]] = {}
+        for status_id in sorted(counts):
+            name = None
+            for ticket_id in samples[status_id]:
+                rows = self.api.request("GET", "tickets/read.php", params={"ticket_id": ticket_id})["data"]
+                if len(rows) != 1:
+                    continue
+                if "ticket_status_name" not in rows[0]:
+                    raise VaultFlowError("This ITFlow server doesn't return ticket_status_name on ticket reads; status discovery needs a newer ITFlow")
+                if int(rows[0]["ticket_status"]) != status_id:
+                    continue  # The ticket moved since the list read; its new name belongs to another ID.
+                name = clean_status_name(rows[0]["ticket_status_name"])
+                break
+            if name is None and status_id in BUILTIN_STATUSES:
+                name = BUILTIN_STATUSES[status_id]
+            self.status_cache.learn(status_id, name)
+            live[status_id] = {"name": name, "tickets": counts[status_id]}
+        self.status_cache.save()
+        self._scanned = True
+        return {"complete": complete, "tickets_scanned": scanned, "live": live}
+
+    def status_list(self, *, refresh: bool = True) -> dict[str, Any]:
+        scan = self.scan_statuses() if refresh else None
+        live = scan["live"] if scan else {}
+        cached = self.status_cache.statuses
+        statuses = []
+        for status_id in sorted(set(BUILTIN_STATUSES) | set(cached) | set(live)):
+            entry = live.get(status_id)
+            name = (entry or {}).get("name") or cached.get(status_id, {}).get("name") or BUILTIN_STATUSES.get(status_id)
+            if entry:
+                tickets, source = entry["tickets"], "live"
+            else:
+                tickets = 0 if scan and scan["complete"] else None
+                source = "built-in" if status_id in BUILTIN_STATUSES else "cached"
+            row = {"status_id": status_id, "status_name": name, "tickets": tickets,
+                   "settable": status_id not in UNSETTABLE_STATUSES and name is not None, "source": source}
+            if status_id in cached:
+                row["last_seen"] = cached[status_id]["last_seen"]
+            statuses.append(row)
+        result: dict[str, Any] = {"statuses": statuses}
+        if scan:
+            result.update(complete=scan["complete"], tickets_scanned=scan["tickets_scanned"])
+        result["note"] = ("Lists built-in statuses plus every status a ticket visible to this key is in, or was in when "
+                          "Vault-Flow last read it. Missing one? Put any ticket in it in ITFlow, then run statuses list.")
+        if self.status_cache.warning:
+            result["cache_warning"] = self.status_cache.warning
+        return result
+
+    def resolve_status(self, value: str, *, allow_scan: bool) -> tuple[int, str]:
+        """Turn --status (alias, ID, or exact name ignoring case) into one settable status. Never guesses."""
+        query = " ".join(required_text(value, "status", STATUS_NAME_LIMIT).split())
+        if query in STATUS_ALIASES:
+            status_id = STATUS_ALIASES[query]
+            return status_id, BUILTIN_STATUSES[status_id]
+
+        def matches() -> list[int]:
+            known = self.known_statuses()
+            if query.isdecimal():
+                return [int(query)] if int(query) in known else []
+            return [i for i, name in known.items() if name.casefold() == query.casefold()]
+
+        found = matches()
+        if not found and allow_scan and not self._scanned:
+            self.scan_statuses()
+            found = matches()
+        known = self.known_statuses()
+        if len(found) > 1:
+            options = "; ".join(f"{known[i]} ({i})" for i in found)
+            raise VaultFlowError(f"Status {query!r} matches more than one status: {options}. Use the status ID")
+        if not found:
+            options = "; ".join(f"{name} ({i})" for i, name in sorted(known.items()) if i not in UNSETTABLE_STATUSES)
+            hint = ("Run statuses list to refresh, then preview again." if not allow_scan else
+                    "It may exist but no ticket visible to this key is in it: put any ticket in it in ITFlow, then run statuses list.")
+            raise VaultFlowError(f"Unknown status {query!r}. Known settable statuses: {options}. {hint}")
+        status_id = found[0]
+        if status_id in UNSETTABLE_STATUSES:
+            raise VaultFlowError(f"A note can't set a ticket to {known[status_id]}")
+        return status_id, known[status_id]
 
     def tickets(self, client_id: int, *, limit: int | None = None, max_records: int = 10_000,
                 open_only: bool = False) -> list[dict[str, Any]]:
@@ -782,21 +1042,25 @@ class TicketService:
         if str(ticket.get("ticket_status")) == "5":
             raise VaultFlowError("Closed tickets cannot take notes")
         text = required_text(text, "note")
-        statuses = {"open": 2, "on-hold": 3, "resolved": 4}
-        if status is not None and status not in statuses:
-            raise VaultFlowError("status must be open, on-hold, or resolved")
+        # Apply never scans: a name must resolve from what the preview already saw, or the token check fails.
+        status_id, status_name = self.resolve_status(status, allow_scan=not apply) if status is not None else (None, None)
         worked = time_worked(time) if time is not None else None
         endpoint = "ticket_replies/create.php"
         payload = {"ticket_id": ticket_id, "client_id": ticket["ticket_client_id"],
                    "ticket_reply": render_text(text), "ticket_reply_type": "Internal"}
-        if status is not None:
-            payload["ticket_status"] = statuses[status]
+        if status_id is not None:
+            payload["ticket_status"] = status_id
         if worked is not None:
             payload["ticket_reply_time_worked"] = worked
-        token = self._preview_token(endpoint, ticket, payload, preview_token)
+        # Bind the status name too, so a rename between preview and apply needs a fresh preview.
+        extra = {"status_name": status_name} if status_id is not None else None
+        token = self._preview_token(endpoint, ticket, payload, preview_token, extra)
         if not apply:
             plan = {"action": "add_internal_note", "ticket_id": ticket_id, "client_id": ticket["ticket_client_id"],
                     "note": text, "status": status, "preview_token": token}
+            if status_id is not None:
+                plan.update(status_id=status_id, status_name=status_name,
+                            current_status={"id": int(ticket["ticket_status"]), "name": ticket.get("ticket_status_name")})
             if worked is not None:
                 plan["time_worked"] = worked
             plan["target"] = {"reference": ticket["reference"], "subject": ticket.get("ticket_subject")}
@@ -805,4 +1069,22 @@ class TicketService:
         added = {"ticket_id": ticket_id, "note_id": write_insert_id(answer, "note_id"), "status": status}
         if worked is not None:
             added["time_worked"] = worked
-        return {"added": added}
+        result: dict[str, Any] = {"added": added}
+        if status_id is None:
+            return result
+        added.update(status_id=status_id, status_name=status_name)
+        # Read back so the caller sees the status ITFlow actually holds. The note exists either way: never retry.
+        try:
+            after = self.ticket(ticket_id)
+        except VaultFlowError as exc:
+            result["warning"] = f"Note {added['note_id']} was added; do not retry. Could not read the ticket back to confirm its status: {exc}"
+            return result
+        added["ticket_status"] = {"id": int(after["ticket_status"]), "name": after.get("ticket_status_name")}
+        read_name = clean_status_name(after.get("ticket_status_name"))
+        if read_name is None and int(after["ticket_status"]) == status_id:
+            result["warning"] = (f"Note {added['note_id']} was added; do not retry. The status ID reads back as {status_id}, "
+                                 f"but ITFlow returned no usable status name, so {status_name!r} is unconfirmed. Check ITFlow.")
+        elif int(after["ticket_status"]) != status_id or read_name.casefold() != status_name.casefold():
+            result["warning"] = (f"Note {added['note_id']} was added; do not retry. The ticket's status reads back as "
+                                 f"{after.get('ticket_status_name')!r} ({after['ticket_status']}), not {status_name!r} ({status_id}). Check ITFlow.")
+        return result
